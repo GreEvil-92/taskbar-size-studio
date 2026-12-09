@@ -9,6 +9,13 @@
  *
  * ini: [Taskbar] IconSize=0(默认/关闭) / 36..64
  *      [Diag] Log=0/1(每个 RVA 只记一次)/2(全量)
+ *
+ * v9: MulDivHook 原来每次命中都调 LoadConfig() -> 两次 GetPrivateProfileIntA，
+ *     而这个钩子挂在 explorer 的布局热路径上（每次重排/hover 都会进来）。
+ *     现在改为：后台线程每 200ms 读一次 ini，热路径只读两个 volatile 变量，
+ *     零文件 I/O、零锁；首次读取在注入线程里同步做，注入即生效。
+ *     另外缓存 explorer 基址（原来每次命中都 GetModuleHandle(NULL)），
+ *     并对 IconSize 做范围保护 —— ini 被写坏成天文数字时不会把任务栏撑爆。
  */
 #include <windows.h>
 #include <stdio.h>
@@ -22,14 +29,25 @@ typedef int (WINAPI *MulDivProc)(int, int, int);
 /* 已知的菜单度量调用点：命中时一律透传 */
 #define RVA_MENU_A 0x30C18Au
 #define RVA_MENU_B 0x30DA17u
+/* 配置轮询间隔：够快（肉眼无感），又完全不占热点路径 */
+#define CFG_POLL_MS 200
+/* IconSize 合理区间，超出视为坏配置、按"关闭"处理 */
+#define ICON_SIZE_MIN 24
+#define ICON_SIZE_MAX 96
 
 static MulDivProc pOriginalMulDiv = NULL;
 static HMODULE g_hDll = NULL;
+static BYTE *g_expBase = NULL;
 static char g_ini[MAX_PATH], g_logp[MAX_PATH];
-static int g_iconSize = 0;
-static int g_log = 0;
+static volatile LONG g_iconSize = 0;
+static volatile LONG g_log = 0;
 static DWORD g_seen[128];
-static int g_seenN = 0;
+static volatile LONG g_seenN = 0;
+/* v9: Log=2 全量日志有上限。实测开一个记事本 5 秒就命中 6000+ 次，
+ * 不封顶会几秒钟写出几十 MB。 */
+#define LOG_MAX_LINES 20000
+static volatile LONG g_logLines = 0;
+static volatile LONG g_logFull = 0;
 
 static void Paths(void)
 {
@@ -43,25 +61,61 @@ static void Paths(void)
     strcat(g_ini, "taskbar_size.ini");
 }
 
+/* 只在后台线程 / 注入线程里调用；热路径（MulDivHook）绝不调用它。
+ * 值变化时才写回，避免无意义的 volatile 写和日志噪音。 */
 static void LoadConfig(void)
 {
-    g_iconSize = GetPrivateProfileIntA("Taskbar", "IconSize", 0, g_ini);
-    g_log = GetPrivateProfileIntA("Diag", "Log", 0, g_ini);
+    int size = GetPrivateProfileIntA("Taskbar", "IconSize", 0, g_ini);
+    int lg = GetPrivateProfileIntA("Diag", "Log", 0, g_ini);
+    if (size < ICON_SIZE_MIN || size > ICON_SIZE_MAX) size = 0;  /* 0=关闭 */
+    if (lg < 0 || lg > 2) lg = 0;
+    if (size != (int)g_iconSize) InterlockedExchange(&g_iconSize, size);
+    if (lg != (int)g_log) InterlockedExchange(&g_log, lg);
 }
 
-static void LogHit(DWORD rva, int num, int den, int replaced)
+static DWORD WINAPI ConfigThread(LPVOID lp)
 {
-    int i;
+    (void)lp;
+    for (;;) {
+        LoadConfig();
+        Sleep(CFG_POLL_MS);
+    }
+    return 0;
+}
+
+static void LogHit(DWORD rva, int num, int den, int size, int replaced)
+{
+    int i, n;
     if (g_log < 2) {
-        for (i = 0; i < g_seenN; i++)
+        n = (int)g_seenN;
+        for (i = 0; i < n && i < 128; i++)
             if (g_seen[i] == rva) return;
-        if (g_seenN < 128) g_seen[g_seenN++] = rva;
+        if (n >= 0 && n < 128) {
+            g_seen[n] = rva;
+            InterlockedIncrement(&g_seenN);
+        }
+    }
+    /* 注意：tcc 的 InterlockedIncrement 返回值恒为 1（变量本身自增是对的），
+     * 所以必须自增后读变量来判断上限，不能用返回值。 */
+    InterlockedIncrement(&g_logLines);
+    if (g_logLines > LOG_MAX_LINES) {
+        if (!g_logFull) {
+            FILE *ft = fopen(g_logp, "a");
+            if (ft) {
+                fprintf(ft, "LOG TRUNCATED at %d lines (Log=2 已停写)\n",
+                        (int)LOG_MAX_LINES);
+                fclose(ft);
+            }
+            InterlockedExchange(&g_logFull, 1);
+        }
+        return;
     }
     {
         FILE *f = fopen(g_logp, "a");
         if (f) {
-            fprintf(f, "HIT rva=0x%X num=%d den=%d replaced=%d tid=%lu\n",
-                    rva, num, den, replaced, (unsigned long)GetCurrentThreadId());
+            fprintf(f, "HIT rva=0x%X num=%d den=%d size=%d replaced=%d tid=%lu\n",
+                    rva, num, den, size, replaced,
+                    (unsigned long)GetCurrentThreadId());
             fclose(f);
         }
     }
@@ -69,15 +123,18 @@ static void LogHit(DWORD rva, int num, int den, int replaced)
 
 static int WINAPI MulDivHook(int nNumber, int nNumerator, int nDenominator)
 {
-    if (nDenominator == 96 && nNumber == 24) {
-        void *ret = __builtin_return_address(0);
-        DWORD rva = (DWORD)((char *)ret - (char *)GetModuleHandle(NULL));
-        int allow = (rva >= RVA_TB_LO && rva < RVA_TB_HI) &&
-                    rva != RVA_MENU_A && rva != RVA_MENU_B;
-        LoadConfig();
-        if (g_log) LogHit(rva, nNumber, nDenominator, allow && g_iconSize > 0);
-        if (allow && g_iconSize > 0)
-            nNumber = g_iconSize;
+    if (nNumber == 24 && nDenominator == 96) {
+        int size = (int)g_iconSize;
+        int lg = (int)g_log;
+        /* v9: 未启用且不记日志时直接透传，连返回值地址都不取 */
+        if (size > 0 || lg) {
+            void *ret = __builtin_return_address(0);
+            DWORD rva = (DWORD)((char *)ret - (char *)g_expBase);
+            int allow = (rva >= RVA_TB_LO && rva < RVA_TB_HI) &&
+                        rva != RVA_MENU_A && rva != RVA_MENU_B;
+            if (lg) LogHit(rva, nNumber, nDenominator, size, allow && size > 0);
+            if (allow && size > 0) nNumber = size;
+        }
     }
     if (pOriginalMulDiv)
         return pOriginalMulDiv(nNumber, nNumerator, nDenominator);
@@ -125,6 +182,7 @@ static DWORD WINAPI InstallHookThread(LPVOID lp)
     };
     void **pp = NULL;
     int i;
+    g_expBase = (BYTE *)hExp;          /* v9: 热路径不再每次 GetModuleHandle */
     for (i = 0; i < 4; i++) {
         pp = FindIatEntry(hExp, dlls[i], "MulDiv");
         if (pp) break;
@@ -138,7 +196,8 @@ static DWORD WINAPI InstallHookThread(LPVOID lp)
             VirtualProtect(pp, sizeof(void *), old, &old);
         }
     }
-    LoadConfig();
+    LoadConfig();                       /* 注入即按当前 ini 生效，不用等轮询 */
+    CreateThread(NULL, 0, ConfigThread, NULL, 0, NULL);
     return 0;
 }
 

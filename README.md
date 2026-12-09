@@ -155,7 +155,27 @@ tcc 不支持 `__try/__except`，所以不用 SEH，改成**纯校验**：写内
   （`user32!SetWindowPos` / `MoveWindow`）在 explorer 内存里读出来指向本 DLL，
   说明新校验没有误杀正常补丁；栏高 101、托盘双排、右键菜单 453×752 行高 48/57 不变。
 
+### 2026-12-10（修复 #8：MulDiv 热路径不再读 ini）
+实测这个钩子确实在热路径上：**开关一次记事本，5 秒内 `MulDiv(24,dpi,96)` 命中 6000–10000 次**，
+其中还包含右键菜单那两个调用点（`replaced=0` 透传）。旧实现每次命中都要
+`LoadConfig()` → 两次 `GetPrivateProfileIntA`，等于每 5 秒上万次 ini 解析。
+
+- 配置改由后台线程轮询：`ConfigThread` 每 200ms 读一次 ini，写入
+  `volatile LONG g_iconSize / g_log`；`MulDivHook` 只读这两个变量，
+  **零文件 I/O、零锁**。首次读取仍在注入线程里同步做，注入即生效。
+- `g_expBase` 缓存 explorer 基址，不再每次命中都 `GetModuleHandle(NULL)`。
+- 未启用且不记日志时直接透传，连 `__builtin_return_address(0)` 都不取。
+- `IconSize` 加范围保护（24–96），ini 被写坏成 200/负数时按「关闭」处理，
+  不会把任务栏撑爆。
+- `[Diag] Log=2` 加 20000 行上限，超出写一行 `LOG TRUNCATED` 后停写
+  （这个量级不封顶几秒就能写出几十 MB）。
+- 坑：**tcc 的 `InterlockedIncrement` 返回值恒为 1**（变量本身自增正常），
+  所以上限判断必须「先自增、再读变量」，不能用返回值。
+
+验证：`IconSize` 59 → 40 → 200 → 59 运行中切换，日志里 `size=` 依次为
+`59 / 40 / 0 / 59`（200 被保护成 0），无需重启 explorer；轮询线程 3 秒 CPU 0ms；
+栏高 101、托盘双排、开始按钮 84px、右键菜单 453×752 行高 48/57 均不变。
+
 ### 待办（未修）
-- `MulDiv` 热路径里的 ini 读取未加缓存；`[Diag] Log=2` 无行数上限。
 - DPI 换算仍有三处写死 `1.5`；`START_SIZE_MIN/MAX` 按 150% 反推。
 - `v12r15.c` 中 `InstallSPHook` 等约 220 行死代码未清。
