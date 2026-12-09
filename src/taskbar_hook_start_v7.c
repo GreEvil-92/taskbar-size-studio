@@ -27,6 +27,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <string.h>
 DWORD WINAPI timeBeginPeriod(UINT);
 
 typedef BOOL (WINAPI *ALPHABLEND)(HDC, int, int, int, int, HDC,
@@ -422,6 +423,81 @@ static BOOL WINAPI HookMove(HWND h, int x, int y, int w, int hh,
     return g_realMove(h, x, y, w, hh, repaint);
 }
 
+/* ---- v8: patch guard (纯校验，替代 tcc 编不了的 __try/__except) ----
+ * 目标：任何写内存的补丁动作之前，先确认
+ *   1) 地址区间落在目标模块的 SizeOfImage 之内（上界校验，防 RVA 写错）
+ *   2) 目标页已提交(MEM_COMMIT)、可读、非 PAGE_GUARD/NOACCESS
+ *   3) 原目标指针指向可执行页（确认槽位里装的确实是函数地址）
+ * 任一条不满足就放弃补丁并写日志 —— 表现为"钩子没装上"，
+ * 而不是把 explorer 打崩。VirtualQuery 本身不会抛异常，可安全用于坏地址。 */
+typedef struct {
+    ULONG_PTR base;
+    ULONG_PTR end;
+} IMGRANGE;
+
+static int ImgRangeOf(HMODULE mod, IMGRANGE *out)
+{
+    IMAGE_DOS_HEADER *dos;
+    IMAGE_NT_HEADERS *nt;
+    ULONG_PTR size;
+    if (!mod || !out) return 0;
+    dos = (IMAGE_DOS_HEADER *)mod;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    nt = (IMAGE_NT_HEADERS *)((char *)mod + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+    size = nt->OptionalHeader.SizeOfImage;
+    if (!size) return 0;
+    out->base = (ULONG_PTR)mod;
+    out->end = out->base + size;
+    return 1;
+}
+
+static int InImg(const IMGRANGE *r, const void *addr, size_t len)
+{
+    ULONG_PTR a = (ULONG_PTR)addr;
+    if (!r || !r->end) return 0;
+    if (a < r->base || a >= r->end) return 0;
+    if (len > (size_t)(r->end - a)) return 0;
+    return 1;
+}
+
+static int MemReadable(const void *addr, size_t len)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    ULONG_PTR a, q, stop;
+    if (!addr || !len) return 0;
+    a = (ULONG_PTR)addr;
+    stop = a + len;
+    if (stop < a) return 0;
+    q = a;
+    while (q < stop) {
+        DWORD p;
+        if (!VirtualQuery((LPCVOID)q, &mbi, sizeof(mbi))) return 0;
+        if (mbi.State != MEM_COMMIT) return 0;
+        if (mbi.Protect & PAGE_GUARD) return 0;
+        p = mbi.Protect & 0xFF;
+        if (p != PAGE_READONLY && p != PAGE_READWRITE &&
+            p != PAGE_WRITECOPY && p != PAGE_EXECUTE_READ &&
+            p != PAGE_EXECUTE_READWRITE && p != PAGE_EXECUTE_WRITECOPY)
+            return 0;
+        q = (ULONG_PTR)mbi.BaseAddress + mbi.RegionSize;
+    }
+    return 1;
+}
+
+static int MemExecutable(const void *addr)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    DWORD p;
+    if (!addr) return 0;
+    if (!VirtualQuery(addr, &mbi, sizeof(mbi))) return 0;
+    if (mbi.State != MEM_COMMIT) return 0;
+    if (mbi.Protect & PAGE_GUARD) return 0;
+    p = mbi.Protect & 0xFF;
+    return (p == PAGE_EXECUTE || p == PAGE_EXECUTE_READ ||
+            p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY);
+}
+
 static BOOL HookIatEntry(HMODULE mod, const char *funcName, void *newFn,
                          void **oldFn)
 {
@@ -431,14 +507,18 @@ static BOOL HookIatEntry(HMODULE mod, const char *funcName, void *newFn,
     IMAGE_NT_HEADERS *nt;
     IMAGE_DATA_DIRECTORY *imp;
     IMAGE_IMPORT_DESCRIPTOR *desc;
-    if (!mod || dos->e_magic != IMAGE_DOS_SIGNATURE) return FALSE;
+    IMGRANGE img;
+    if (!mod || !funcName || !newFn || !oldFn) return FALSE;
+    if (!ImgRangeOf(mod, &img)) return FALSE;
+    dos = (IMAGE_DOS_HEADER *)mod;
     nt = (IMAGE_NT_HEADERS *)((char *)mod + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return FALSE;
     imp = &nt->OptionalHeader.DataDirectory[1];
     if (!imp->VirtualAddress) return FALSE;
     desc = (IMAGE_IMPORT_DESCRIPTOR *)((char *)mod + imp->VirtualAddress);
     for (; desc->Name; desc++) {
         IMAGE_THUNK_DATA *oft, *ft;
+        if (!InImg(&img, desc, sizeof(*desc))) break;
+        if (!InImg(&img, (char *)mod + desc->Name, 1)) break;
         oft = desc->OriginalFirstThunk
                   ? (IMAGE_THUNK_DATA *)((char *)mod +
                                          desc->OriginalFirstThunk)
@@ -448,17 +528,26 @@ static BOOL HookIatEntry(HMODULE mod, const char *funcName, void *newFn,
             IMAGE_IMPORT_BY_NAME *ibn;
             void **slot;
             DWORD oldprot;
+            if (!InImg(&img, oft, sizeof(*oft)) ||
+                !InImg(&img, ft, sizeof(*ft)))
+                break;
             if (IMAGE_SNAP_BY_ORDINAL(oft->u1.Ordinal)) continue;
             ibn = (IMAGE_IMPORT_BY_NAME *)((char *)mod +
                                            oft->u1.AddressOfData);
+            if (!InImg(&img, ibn, sizeof(*ibn))) continue;
             if (lstrcmpA((char *)ibn->Name, funcName) != 0) continue;
             slot = (void **)&ft->u1.Function;
+            /* v8: IAT 槽位必须在镜像内，且页可读，否则跳过（防畸形导入表越界写） */
+            if (!InImg(&img, slot, sizeof(void *))) continue;
+            if (!MemReadable(slot, sizeof(void *))) continue;
             if (!VirtualProtect(slot, sizeof(void *),
                                 PAGE_EXECUTE_READWRITE, &oldprot))
-                return FALSE;
+                continue;
             if (!*oldFn) *oldFn = *slot;
             *slot = newFn;
-            VirtualProtect(slot, sizeof(void *), oldprot, &oldprot);
+            if (!VirtualProtect(slot, sizeof(void *), oldprot, &oldprot))
+                Logf("WARN restore prot on IAT %s failed err=%d",
+                     funcName, (int)GetLastError());
             return TRUE;
         }
     }
@@ -482,26 +571,56 @@ typedef BOOL (WINAPI *MODULEWALK)(HANDLE, MYMODULEENTRY32W *);
 typedef HANDLE (WINAPI *CREATESNAP)(DWORD, DWORD);
 
 static int g_iatSlots = 0;
+/* v8: 转发器补丁结果位标记 —— 1=SetWindowPos 成功 2=MoveWindow 成功。
+ * 安装发生在 FastGuard 线程启动瞬间，那时 [StartBtn] Log 还没读到，
+ * 安装日志必然丢失；所以把结果存下来，由 Monitor 的 Probe 输出。 */
+static volatile int g_fwd = 0;
 
 /* Retarget the destination pointer inside a jmp [rip+disp32] forwarder.
  * *real receives the original destination so proxies keep working after
- * the entry itself starts jumping into the hook. */
-static int PatchForwarderEntry(void *entry, void *hook, void **real)
+ * the entry itself starts jumping into the hook.
+ *
+ * v8: entry/slot 全部先过 InImg/MemReadable 校验。原实现直接用
+ *      p+6+*(int*)(p+2) 当槽位地址就写，只要 entry 不是标准转发器
+ *      （或算出来的 disp 是垃圾）就会写到任意地址，把 explorer 打崩。 */
+static int PatchForwarderEntry(HMODULE mod, void *entry, void *hook, void **real)
 {
     unsigned char *p = (unsigned char *)entry;
+    IMGRANGE img;
     void **slot;
     void *dest;
-    DWORD prot;
-    if (!entry || !real) return FALSE;
+    DWORD prot, back;
+    if (!entry || !hook || !real) return FALSE;
+    if (!ImgRangeOf(mod, &img)) return FALSE;
+    if (!InImg(&img, entry, 6)) return FALSE;
     if (p[0] != 0xFF || p[1] != 0x25) return FALSE;
+    if (!InImg(&img, p + 2, sizeof(int))) return FALSE;
     slot = (void **)(p + 6 + *(const int *)(p + 2));
-    dest = *slot;
-    if (!dest || dest == hook) return FALSE;
-    if (!VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &prot))
+    if (!InImg(&img, slot, sizeof(void *))) {
+        /* 个别版本的转发槽落在别的模块（apiset 跳板），此时退化为页校验，
+         * 但必须留日志，方便以后核对 RVA/版本变化。 */
+        Logf("WARN forwarder slot %p outside image [%p..%p)",
+             slot, (void *)img.base, (void *)img.end);
+    }
+    if (!MemReadable(slot, sizeof(void *))) {
+        Logf("FAIL forwarder slot %p not readable", slot);
         return FALSE;
+    }
+    memcpy(&dest, slot, sizeof(dest));
+    if (!dest || dest == hook) return FALSE;
+    if (!MemExecutable(dest)) {
+        Logf("FAIL forwarder dest %p not executable", dest);
+        return FALSE;
+    }
+    if (!VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &prot)) {
+        Logf("FAIL VirtualProtect(forwarder slot) err=%d", (int)GetLastError());
+        return FALSE;
+    }
     *real = dest;
-    *slot = hook;
-    VirtualProtect(slot, sizeof(void *), prot, &prot);
+    memcpy(slot, &hook, sizeof(hook));
+    if (!VirtualProtect(slot, sizeof(void *), prot, &back))
+        Logf("WARN restore prot on forwarder slot %p err=%d",
+             slot, (int)GetLastError());
     return TRUE;
 }
 
@@ -575,16 +694,19 @@ static void InstallIatHooks(void)
      * int3 padding, so instead of copying instructions we retarget the
      * stored destination pointer -- the safest possible inline hook. */
     {
-        void *e = (void *)GetProcAddress(
-            GetModuleHandleA("user32.dll"), "SetWindowPos");
-        if (PatchForwarderEntry(e, (void *)HookSWP, (void **)&g_realSWP))
+        HMODULE u32 = GetModuleHandleA("user32.dll");
+        void *e = (void *)GetProcAddress(u32, "SetWindowPos");
+        if (PatchForwarderEntry(u32, e, (void *)HookSWP, (void **)&g_realSWP)) {
+            g_fwd |= 1;
             Logf("forwarder SetWindowPos @%p -> hook (real=%p)",
                  e, (void *)g_realSWP);
-        e = (void *)GetProcAddress(
-            GetModuleHandleA("user32.dll"), "MoveWindow");
-        if (PatchForwarderEntry(e, (void *)HookMove, (void **)&g_realMove))
+        }
+        e = (void *)GetProcAddress(u32, "MoveWindow");
+        if (PatchForwarderEntry(u32, e, (void *)HookMove, (void **)&g_realMove)) {
+            g_fwd |= 2;
             Logf("forwarder MoveWindow @%p -> hook (real=%p)",
                  e, (void *)g_realMove);
+        }
     }
 }
 
@@ -702,9 +824,9 @@ static DWORD WINAPI Monitor(LPVOID lp)
             WritePrivateProfileStringA("StartBtn", "Probe", "0", g_ini);
             dos = (IMAGE_DOS_HEADER *)hm;
             nt = (IMAGE_NT_HEADERS *)((char *)hm + dos->e_lfanew);
-            Logf("iat status: slots=%d swp=%p dwp=%p move=%p",
+            Logf("iat status: slots=%d swp=%p dwp=%p move=%p fwd=%d",
                  g_iatSlots, (void *)g_realSWP, (void *)g_realDWP,
-                 (void *)g_realMove);
+                 (void *)g_realMove, g_fwd);
         }
         g_enabled = GetPrivateProfileIntA("StartBtn", "Enabled", 0, g_ini);
         g_fit = GetPrivateProfileIntA("StartBtn", "Fit", 1, g_ini);

@@ -180,28 +180,117 @@ static void TryInstallPager(void)
     }
 }
 
+/* ---- v8: patch guard (纯校验，替代 tcc 编不了的 __try/__except) ----
+ * 任何写内存的补丁动作之前，先确认
+ *   1) 地址区间落在目标模块的 SizeOfImage 之内（上界校验，防 RVA 写错）
+ *   2) 目标页已提交(MEM_COMMIT)、可读、非 PAGE_GUARD/NOACCESS
+ *   3) 原槽位里装的指针指向可执行页（确认确实是函数地址，不是垃圾）
+ * 不满足就放弃补丁并写日志：表现为"钩子没装上"，而不是把 explorer 打崩。
+ * VirtualQuery 对坏地址返回 0 而不抛异常，可安全用于校验。 */
+typedef struct {
+    ULONG_PTR base;
+    ULONG_PTR end;
+} IMGRANGE;
+
+static int ImgRangeOf(HMODULE mod, IMGRANGE *out)
+{
+    IMAGE_DOS_HEADER *dos;
+    IMAGE_NT_HEADERS *nt;
+    ULONG_PTR size;
+    if (!mod || !out) return 0;
+    dos = (IMAGE_DOS_HEADER *)mod;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    nt = (IMAGE_NT_HEADERS *)((char *)mod + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+    size = nt->OptionalHeader.SizeOfImage;
+    if (!size) return 0;
+    out->base = (ULONG_PTR)mod;
+    out->end = out->base + size;
+    return 1;
+}
+
+static int InImg(const IMGRANGE *r, const void *addr, size_t len)
+{
+    ULONG_PTR a = (ULONG_PTR)addr;
+    if (!r || !r->end) return 0;
+    if (a < r->base || a >= r->end) return 0;
+    if (len > (size_t)(r->end - a)) return 0;
+    return 1;
+}
+
+static int MemReadable(const void *addr, size_t len)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    ULONG_PTR a, q, stop;
+    if (!addr || !len) return 0;
+    a = (ULONG_PTR)addr;
+    stop = a + len;
+    if (stop < a) return 0;
+    q = a;
+    while (q < stop) {
+        DWORD p;
+        if (!VirtualQuery((LPCVOID)q, &mbi, sizeof(mbi))) return 0;
+        if (mbi.State != MEM_COMMIT) return 0;
+        if (mbi.Protect & PAGE_GUARD) return 0;
+        p = mbi.Protect & 0xFF;
+        if (p != PAGE_READONLY && p != PAGE_READWRITE &&
+            p != PAGE_WRITECOPY && p != PAGE_EXECUTE_READ &&
+            p != PAGE_EXECUTE_READWRITE && p != PAGE_EXECUTE_WRITECOPY)
+            return 0;
+        q = (ULONG_PTR)mbi.BaseAddress + mbi.RegionSize;
+    }
+    return 1;
+}
+
+static int MemExecutable(const void *addr)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    DWORD p;
+    if (!addr) return 0;
+    if (!VirtualQuery(addr, &mbi, sizeof(mbi))) return 0;
+    if (mbi.State != MEM_COMMIT) return 0;
+    if (mbi.Protect & PAGE_GUARD) return 0;
+    p = mbi.Protect & 0xFF;
+    return (p == PAGE_EXECUTE || p == PAGE_EXECUTE_READ ||
+            p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY);
+}
+
 /* ---- IAT helpers ---- */
 
 static void **FindIat(HMODULE base, const char *mod, const char *func)
 {
-    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
-    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)((BYTE *)base + dos->e_lfanew);
-    DWORD rva = nt->OptionalHeader.DataDirectory[1].VirtualAddress;
+    IMAGE_DOS_HEADER *dos;
+    IMAGE_NT_HEADERS *nt;
     IMAGE_IMPORT_DESCRIPTOR *imp;
+    IMGRANGE img;
+    DWORD rva;
+    if (!ImgRangeOf(base, &img)) return NULL;
+    dos = (IMAGE_DOS_HEADER *)base;
+    nt = (IMAGE_NT_HEADERS *)((BYTE *)base + dos->e_lfanew);
+    rva = nt->OptionalHeader.DataDirectory[1].VirtualAddress;
     if (!rva) return NULL;
     imp = (IMAGE_IMPORT_DESCRIPTOR *)((BYTE *)base + rva);
     for (; imp->Name; imp++) {
-        char *nm = (char *)base + imp->Name;
+        char *nm;
         IMAGE_THUNK_DATA *oft, *ft;
+        if (!InImg(&img, imp, sizeof(*imp))) break;
+        nm = (char *)base + imp->Name;
+        if (!InImg(&img, nm, 1)) break;
         if (lstrcmpiA(nm, mod)) continue;
         oft = imp->OriginalFirstThunk
                   ? (IMAGE_THUNK_DATA *)((BYTE *)base + imp->OriginalFirstThunk)
                   : (IMAGE_THUNK_DATA *)((BYTE *)base + imp->FirstThunk);
         ft = (IMAGE_THUNK_DATA *)((BYTE *)base + imp->FirstThunk);
-        for (; oft->u1.Function; oft++, ft++) {
+        for (;; oft++, ft++) {
             IMAGE_IMPORT_BY_NAME *ibn;
+            /* v8: 每次取值前先确认 thunk 在镜像内，畸形导入表不再越界读 */
+            if (!InImg(&img, oft, sizeof(*oft)) ||
+                !InImg(&img, ft, sizeof(*ft)))
+                break;
+            if (!oft->u1.Function) break;
             if (oft->u1.Ordinal & IMAGE_ORDINAL_FLAG) continue;
             ibn = (IMAGE_IMPORT_BY_NAME *)((BYTE *)base + oft->u1.AddressOfData);
+            if (!InImg(&img, ibn, sizeof(*ibn))) continue;
             if (!lstrcmpiA((char *)ibn->Name, func))
                 return (void **)&ft->u1.Function;
         }
@@ -209,16 +298,45 @@ static void **FindIat(HMODULE base, const char *mod, const char *func)
     return NULL;
 }
 
+/* v8: 补丁槽位先过 SizeOfImage 上界 + 页可读 + 目标可执行三重校验，
+ *     VirtualProtect 的返回值必须检查；失败只记日志、不写内存。 */
 static void PatchSlot(ULONG_PTR rva, void *hook, void **real, const char *name)
 {
-    void **slot = (void **)(g_expBase + rva);
-    DWORD old;
-    *real = *slot;
-    if (!*real) { Logf("%s slot empty", name); return; }
-    VirtualProtect(slot, sizeof(void *), PAGE_EXECUTE_READWRITE, &old);
-    *slot = hook;
-    VirtualProtect(slot, sizeof(void *), old, &old);
-    Logf("%s hooked (real %X)", name, (unsigned)(ULONG_PTR)*real);
+    IMGRANGE img;
+    void **slot;
+    void *cur;
+    DWORD old, back;
+    if (!g_expBase) { Logf("%s skip: no exe base", name); return; }
+    if (!ImgRangeOf((HMODULE)g_expBase, &img)) {
+        Logf("%s skip: bad exe image", name);
+        return;
+    }
+    slot = (void **)(g_expBase + rva);
+    if (!InImg(&img, slot, sizeof(void *))) {
+        Logf("%s skip: rva %X out of image (size %X)", name,
+             (unsigned)rva, (unsigned)(img.end - img.base));
+        return;
+    }
+    if (!MemReadable(slot, sizeof(void *))) {
+        Logf("%s skip: slot %X not readable", name, (unsigned)(ULONG_PTR)slot);
+        return;
+    }
+    memcpy(&cur, slot, sizeof(cur));
+    if (!cur) { Logf("%s slot empty", name); return; }
+    if (!MemExecutable(cur)) {
+        Logf("%s skip: slot %X target %X not executable", name,
+             (unsigned)(ULONG_PTR)slot, (unsigned)(ULONG_PTR)cur);
+        return;
+    }
+    if (!VirtualProtect(slot, sizeof(void *), PAGE_EXECUTE_READWRITE, &old)) {
+        Logf("%s skip: VirtualProtect err=%d", name, (int)GetLastError());
+        return;
+    }
+    memcpy(slot, &hook, sizeof(hook));
+    if (!VirtualProtect(slot, sizeof(void *), old, &back))
+        Logf("%s WARN restore prot err=%d", name, (int)GetLastError());
+    *real = cur;
+    Logf("%s hooked (real %X)", name, (unsigned)(ULONG_PTR)cur);
 }
 
 static DWORD WINAPI Monitor(LPVOID lp)
@@ -248,14 +366,19 @@ static DWORD WINAPI Monitor(LPVOID lp)
             {
                 HMODULE cc = GetModuleHandleA("comctl32.dll");
                 void **slot = cc ? FindIat(cc, "user32.dll", "SetWindowPos") : NULL;
-                DWORD old;
-                if (slot && *slot) {
-                    pRealSetPos = (SETPOS)*slot;
-                    VirtualProtect(slot, sizeof(void *), PAGE_EXECUTE_READWRITE, &old);
-                    *slot = (void *)HookSetPos;
-                    VirtualProtect(slot, sizeof(void *), old, &old);
+                DWORD old, back;
+                void *cur = NULL;
+                void *np = (void *)HookSetPos;
+                if (slot) memcpy(&cur, slot, sizeof(cur));
+                if (slot && cur && MemExecutable(cur) &&
+                    VirtualProtect(slot, sizeof(void *), PAGE_EXECUTE_READWRITE, &old)) {
+                    pRealSetPos = (SETPOS)cur;
+                    memcpy(slot, &np, sizeof(np));
+                    if (!VirtualProtect(slot, sizeof(void *), old, &back))
+                        Logf("comctl32 WARN restore prot err=%d", (int)GetLastError());
                     Logf("comctl32 SetWindowPos hooked (slot %X)", (unsigned)(ULONG_PTR)slot);
-                } else Logf("comctl32 SetWindowPos IAT not found");
+                } else Logf("comctl32 SetWindowPos IAT not patched (slot %X)",
+                            (unsigned)(ULONG_PTR)slot);
             }
             done = 1;
         }

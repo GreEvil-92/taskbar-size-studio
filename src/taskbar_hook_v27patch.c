@@ -37,6 +37,63 @@ static void Logf(const char *fmt, ...)
 static const BYTE ORIG[5] = { 0x83, 0xF8, 0xFF, 0x74, 0x62 };
 static const BYTE PATCH[5] = { 0x90, 0x90, 0x90, 0x90, 0x90 };
 
+/* v8: 纯校验（tcc 不支持 __try/__except）。
+ * 越界时绝不去读那 5 个字节 —— 原实现在 SizeOfImage 检查不通过的分支里
+ * 仍然 sprintf("%02X", p[i])，RVA 对不上时会直接读飞把 explorer 打崩。 */
+static int MemReadable(const void *addr, size_t len)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    ULONG_PTR a, q, stop;
+    if (!addr || !len) return 0;
+    a = (ULONG_PTR)addr;
+    stop = a + len;
+    if (stop < a) return 0;
+    q = a;
+    while (q < stop) {
+        DWORD p;
+        if (!VirtualQuery((LPCVOID)q, &mbi, sizeof(mbi))) return 0;
+        if (mbi.State != MEM_COMMIT) return 0;
+        if (mbi.Protect & PAGE_GUARD) return 0;
+        p = mbi.Protect & 0xFF;
+        if (p != PAGE_READONLY && p != PAGE_READWRITE &&
+            p != PAGE_WRITECOPY && p != PAGE_EXECUTE_READ &&
+            p != PAGE_EXECUTE_READWRITE && p != PAGE_EXECUTE_WRITECOPY)
+            return 0;
+        q = (ULONG_PTR)mbi.BaseAddress + mbi.RegionSize;
+    }
+    return 1;
+}
+
+/* 补丁目标 = exe 镜像内 + 页已提交可读，否则返回 NULL */
+static BYTE *GuardTarget(char *why, int whyLen)
+{
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)GetModuleHandleA(NULL);
+    IMAGE_NT_HEADERS *nt;
+    BYTE *p;
+    ULONG_PTR base = (ULONG_PTR)dos, end;
+    if (!dos || dos->e_magic != IMAGE_DOS_SIGNATURE) {
+        if (why) lstrcpyA(why, "bad exe image");
+        return NULL;
+    }
+    nt = (IMAGE_NT_HEADERS *)((BYTE *)dos + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) {
+        if (why) lstrcpyA(why, "bad nt headers");
+        return NULL;
+    }
+    end = base + nt->OptionalHeader.SizeOfImage;
+    p = (BYTE *)base + GUARD_RVA;
+    if ((ULONG_PTR)p < base || (ULONG_PTR)p + 8 > end) {
+        if (why) lstrcpyA(why, "rva out of image");
+        return NULL;
+    }
+    if (!MemReadable(p, 5)) {
+        if (why) lstrcpyA(why, "target not readable");
+        return NULL;
+    }
+    if (why) why[0] = 0;
+    return p;
+}
+
 static DWORD WINAPI Monitor(LPVOID lp)
 {
     int applied = 0, state = -1;
@@ -44,18 +101,24 @@ static DWORD WINAPI Monitor(LPVOID lp)
     for (;;) {
         int want = GetPrivateProfileIntA("Diag", "Patch", 0, g_ini);
         if (want && !applied) {
-            IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)GetModuleHandleA(NULL);
-            IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)((BYTE *)dos + dos->e_lfanew);
-            BYTE *p = (BYTE *)dos + GUARD_RVA;
-            DWORD old;
-            if ((ULONG_PTR)nt->OptionalHeader.SizeOfImage > GUARD_RVA + 8 &&
-                memcmp(p, ORIG, 5) == 0) {
-                VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &old);
-                memcpy(p, PATCH, 5);
-                VirtualProtect(p, 5, old, &old);
-                FlushInstructionCache(GetCurrentProcess(), p, 5);
-                applied = 1; state = 1;
-                Logf("PATCH applied exp+%X: 83F8FF 7462 -> NOPs", GUARD_RVA);
+            char why[64];
+            BYTE *p = GuardTarget(why, sizeof(why));
+            DWORD old, back;
+            if (!p) {
+                Logf("PATCH SKIP: %s (exp+%X)", why, GUARD_RVA);
+                applied = 1; state = 0;
+            } else if (memcmp(p, ORIG, 5) == 0) {
+                if (!VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &old)) {
+                    Logf("PATCH SKIP: VirtualProtect err=%d", (int)GetLastError());
+                    applied = 1; state = 0;
+                } else {
+                    memcpy(p, PATCH, 5);
+                    if (!VirtualProtect(p, 5, old, &back))
+                        Logf("PATCH WARN restore prot err=%d", (int)GetLastError());
+                    FlushInstructionCache(GetCurrentProcess(), p, 5);
+                    applied = 1; state = 1;
+                    Logf("PATCH applied exp+%X: 83F8FF 7462 -> NOPs", GUARD_RVA);
+                }
             } else {
                 char b[16];
                 int i;
@@ -65,15 +128,22 @@ static DWORD WINAPI Monitor(LPVOID lp)
                 applied = 1; state = 0;
             }
         } else if (!want && applied && state == 1) {
-            IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)GetModuleHandleA(NULL);
-            BYTE *p = (BYTE *)dos + GUARD_RVA;
-            DWORD old;
-            VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &old);
-            memcpy(p, ORIG, 5);
-            VirtualProtect(p, 5, old, &old);
-            FlushInstructionCache(GetCurrentProcess(), p, 5);
-            applied = 0; state = 0;
-            Logf("PATCH reverted");
+            char why[64];
+            BYTE *p = GuardTarget(why, sizeof(why));
+            DWORD old, back;
+            if (!p) {
+                Logf("REVERT SKIP: %s", why);
+                applied = 0; state = 0;
+            } else if (!VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &old)) {
+                Logf("REVERT SKIP: VirtualProtect err=%d", (int)GetLastError());
+            } else {
+                memcpy(p, ORIG, 5);
+                if (!VirtualProtect(p, 5, old, &back))
+                    Logf("REVERT WARN restore prot err=%d", (int)GetLastError());
+                FlushInstructionCache(GetCurrentProcess(), p, 5);
+                applied = 0; state = 0;
+                Logf("PATCH reverted");
+            }
         }
         Sleep(250);
     }

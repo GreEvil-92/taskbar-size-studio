@@ -73,7 +73,8 @@ tcc\tcc\tcc.exe -shared -o taskbar_hook_v6.dll      src\taskbar_hook_v8size.c
 tcc\tcc\tcc.exe -shared -o taskbar_hook_v12r21.dll  src\taskbar_hook_v12r15.c
 tcc\tcc\tcc.exe -shared -o taskbar_hook_v27patch2.dll src\taskbar_hook_v27patch.c
 tcc\tcc\tcc.exe -shared -o taskbar_hook_v33fix2.dll src\taskbar_hook_v33fix.c
-tcc\tcc\tcc.exe -shared -o taskbar_hook_start_v7.dll src\taskbar_hook_start_v7.c
+tcc\tcc\tcc.exe -shared -o taskbar_hook_start_v7.dll src\taskbar_hook_start_v7.c -lwinmm
+:: start_v7 用到 timeBeginPeriod，需要 winmm 导入库（lib\winmm.def，随 tcc 分发）
 ```
 
 重新采集 RVA 的思路：给 hook 加 `__builtin_return_address(0)`，记录每次命中 `MulDiv(24,dpi,96)` 的 `RVA = 返回地址 - explorer 基址`，再分「布局阶段 / 打开菜单阶段」各采一轮，落在菜单阶段的那几个就是必须排除的。
@@ -123,9 +124,38 @@ src/                        上述 DLL 的 C 源码
   `[StartBtn]`，`Patch` 读不到默认值 0，点击守卫补丁静默不生效。
 - ini 读写编码由 `ascii(ignore)` 改为 `mbcs`，中文目录下的 BMP 路径不再被丢弃。
 
+### 2026-12-10（修复 #4：补丁写入的边界校验）
+tcc 不支持 `__try/__except`，所以不用 SEH，改成**纯校验**：写内存之前先过三道关，
+任一条不过就放弃补丁并写日志 —— 表现为「钩子没装上」，而不是把 explorer 打崩。
+
+- 新增 `IMGrange / ImgRangeOf() / InImg() / MemReadable() / MemExecutable()`：
+  - `InImg`：区间必须完整落在目标模块 `SizeOfImage` 内，且用减法比较长度，避免指针溢出；
+  - `MemReadable`：逐页 `VirtualQuery`，要求 `MEM_COMMIT`、非 `PAGE_GUARD`、权限可读；
+  - `MemExecutable`：确认槽位里装的指针指向可执行页（真的是函数地址，不是垃圾）。
+- `taskbar_hook_start_v7.c`
+  - `PatchForwarderEntry` 新增 `mod` 参数：`entry` 必须在镜像内、前两字节必须是 `FF 25`、
+    `p+6+disp32` 算出的槽位先校验范围与可读性、槽位里的原目标还要可执行，然后才改；
+    槽位落在镜像外时退化为页校验并写 `WARN forwarder slot ... outside image`。
+  - `HookIatEntry`：PE 头校验、导入描述符/名称/thunk/IAT 槽位逐项判界，
+    畸形导入表不再越界遍历（原来 `oft->u1.Ordinal` 直接当循环条件解引用）。
+  - 转发器补丁结果记录到 `g_fwd` 位标记，`[StartBtn] Probe=1` 时会写进
+    `iat status: slots=.. swp=.. dwp=.. move=.. fwd=3`（安装发生在毫秒级，日志开关
+    那时还没读到，所以结果必须留到 Probe 里看）。
+- `taskbar_hook_v33fix.c`
+  - `PatchSlot`：`g_expBase + rva` 先校验在 exe 镜像内、页可读、原目标可执行，
+    `VirtualProtect` 返回值必须判断，恢复失败也记 `WARN`。
+  - `FindIat`：模块合法性、导入描述符/名称/thunk 全部判界。
+  - comctl32 IAT 补丁同上一套校验。
+- `taskbar_hook_v27patch.c`
+  - 原来 `SizeOfImage` 判界失败的分支里仍然 `sprintf("%02X", p[i])` 读那 5 个字节，
+    RVA 对不上时会读飞；现在统一走 `GuardTarget()`，越界直接 `PATCH SKIP`。
+  - `VirtualProtect` 成功/失败、恢复失败都有日志。
+- 验证：`guard_test` 单测 16 项（野指针 `0x1`、`0x7FFFFFFF0000`、`end-4` 越界、
+  `len=SIZE_MAX` 溢出、NULL 镜像）全部按预期拒绝且不崩；线上两个转发器槽
+  （`user32!SetWindowPos` / `MoveWindow`）在 explorer 内存里读出来指向本 DLL，
+  说明新校验没有误杀正常补丁；栏高 101、托盘双排、右键菜单 453×752 行高 48/57 不变。
+
 ### 待办（未修）
-- `taskbar_hook_start_v7.c` / `taskbar_hook_v33fix.c` 的补丁写入仍缺
-  `SizeOfImage` 上界校验与 `VirtualProtect` 返回值检查（tcc 不支持 `__try`，需改用纯校验或 VEH）。
 - `MulDiv` 热路径里的 ini 读取未加缓存；`[Diag] Log=2` 无行数上限。
 - DPI 换算仍有三处写死 `1.5`；`START_SIZE_MIN/MAX` 按 150% 反推。
 - `v12r15.c` 中 `InstallSPHook` 等约 220 行死代码未清。
