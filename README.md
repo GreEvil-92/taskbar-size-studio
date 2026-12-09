@@ -1,0 +1,105 @@
+# Taskbar Size Studio / 任务栏尺寸调节工作室
+
+Windows 10（19045）任务栏尺寸与外观调节工具：**连续调节任务栏图标大小（36–64 px）**、**托盘通知区域横向双排**、**开始按钮自定义图案**，并可一键还原系统默认样式。
+
+界面用 Python + Tkinter 编写，实际改动由注入到 `explorer.exe` 的 5 个 C 写的 DLL 完成（全部可逆）。
+
+## 功能
+
+| 功能 | 实现 | 开关 |
+|---|---|---|
+| 连续调节图标尺寸 36–64 px | IAT hook `MulDiv`，只改任务栏按钮度量区间 | `[Taskbar] IconSize` |
+| 托盘通知区横向双排 | 子类化托盘 toolbar / SysPager，改写 `TB_SETROWS` 与容器宽度 | `[Taskbar] TrayRows=2` |
+| 开始按钮三态图案 | 子类化 Start 窗口，`WM_PAINT` 里 AlphaBlend 用户 BMP | `[StartBtn] Enabled` |
+| 点击守卫 / 宽度冻结 | NOP 补丁 + 宽度夹紧 + 幽灵 DOWN 吞噬 | `[Diag] Patch/FixClick/FixJump/Freeze` |
+
+## 运行
+
+```
+双击 启动.bat        # 或  python TaskbarSizeStudio.py
+```
+
+- 依赖：Python 3.x（自带 tkinter）。Pillow 仅「导入开始按钮三态图」时需要。
+- DLL 必须与 `TaskbarSizeStudio.py` **同目录**（程序按自身路径查找）。
+- 需要以能写 `explorer.exe` 内存的权限运行；部分安全软件会拦截远程线程注入。
+
+## 配置 `taskbar_size.ini`
+
+```ini
+[Taskbar]
+IconSize=59          ; 0=系统默认；36..64 连续生效
+TrayRows=2           ; 0=单排；2=双排
+TrayBtnH=0           ; 0=自动（=任务栏高度/行数）
+
+[Diag]
+Log=0                ; 0 关；1 每个调用点记一次；2 全量（写 tb_size_log.txt）
+Repop=1
+Patch=1
+Freeze=1
+FixClick=1
+FixJump=1
+
+[StartBtn]
+Size=56
+Enabled=1
+Fit=1
+Bmp0=... # 普通
+Bmp1=... # 悬停
+Bmp2=... # 按下
+```
+
+改 ini 后 DLL 会自行轮询生效；图标尺寸变化需要一次任务栏重排（程序里点「应用」即会触发 `SHChangeNotify`）。
+
+## 右键菜单比例为什么不会乱
+
+老版本把 `explorer.exe` 里所有 `MulDiv(24, dpi, 96)` 都替换成 `IconSize`。实测该模式在 explorer 里共有 5 个调用点：
+
+| RVA | 用途 | 处理 |
+|---|---|---|
+| `0x5264D` `0x5269F` `0x527A1` | 任务栏按钮 / 图标度量 | 替换 |
+| `0x30C18A` `0x30DA17` | 右键菜单度量 | 透传（绝不替换） |
+
+一旦菜单度量被替换，行高会跟着放大到 ~100 px 并被 explorer 缓存，只有重启 explorer 才恢复。现在 `src/taskbar_hook_v8size.c` 只在 `0x52600–0x52800` 区间替换，菜单保持系统默认尺寸。
+
+> RVA 绑定当前 explorer 版本（Win10 19045）。若系统大版本升级，表现为「图标不再放大」而不是菜单被撑坏；此时需按下面的方法重新采集 RVA。
+
+## 自己编译 DLL
+
+TinyCC（`-shared` 即可产出 64 位 DLL）：
+
+```
+tcc\tcc\tcc.exe -shared -o taskbar_hook_v6.dll      src\taskbar_hook_v8size.c
+tcc\tcc\tcc.exe -shared -o taskbar_hook_v12r21.dll  src\taskbar_hook_v12r15.c
+tcc\tcc\tcc.exe -shared -o taskbar_hook_v27patch2.dll src\taskbar_hook_v27patch.c
+tcc\tcc\tcc.exe -shared -o taskbar_hook_v33fix2.dll src\taskbar_hook_v33fix.c
+tcc\tcc\tcc.exe -shared -o taskbar_hook_start_v7.dll src\taskbar_hook_start_v7.c
+```
+
+重新采集 RVA 的思路：给 hook 加 `__builtin_return_address(0)`，记录每次命中 `MulDiv(24,dpi,96)` 的 `RVA = 返回地址 - explorer 基址`，再分「布局阶段 / 打开菜单阶段」各采一轮，落在菜单阶段的那几个就是必须排除的。
+
+## 完整还原系统默认
+
+1. 界面里关掉「托盘双排」、`StartBtn Enabled=0`；或直接把 ini 写成 `IconSize=0 / TrayRows=0 / [StartBtn] Enabled=0`
+2. 重启 explorer（任务管理器 → 重启 Windows 资源管理器），所有 hook 卸载
+
+脚本 `emergency_restore` 类逻辑见程序内的卸载流程：先写关闭态 ini，再 `taskkill explorer` 让系统自动重启。
+
+## 已知限制
+
+- 仅针对 Win10 19045 的 explorer 布局；Win11 任务栏架构不同，不适用。
+- 双排效果依赖任务栏高度 ≥ 2 行按钮高度，配合大图标（`IconSize` ≥ 40）时观感最好。
+- 注入有杀软误报风险，源码全部附带，可自行编译。
+
+## 目录
+
+```
+TaskbarSizeStudio.py        主程序
+taskbar_hook_v6.dll         图标尺寸 hook（窄口径）
+taskbar_hook_v12r21.dll     托盘双排
+taskbar_hook_v27patch2.dll  点击守卫
+taskbar_hook_v33fix2.dll    宽度冻结 + 幽灵 DOWN
+taskbar_hook_start_v7.dll   开始按钮图案
+taskbar_size.ini            配置
+start_btn_0/1/2.bmp         开始按钮三态图
+src/                        上述 DLL 的 C 源码
+```

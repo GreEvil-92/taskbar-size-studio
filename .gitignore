@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.log
+tb_size_log.txt
+_recovery/
+*.zip
