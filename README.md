@@ -22,6 +22,7 @@ Windows 10（19045）任务栏尺寸与外观调节工具：**连续调节任务
 - 依赖：Python 3.x（自带 tkinter）。Pillow 仅「导入开始按钮三态图」时需要。
 - DLL 必须与 `TaskbarSizeStudio.py` **同目录**（程序按自身路径查找）。
 - 需要以能写 `explorer.exe` 内存的权限运行；部分安全软件会拦截远程线程注入。
+- 仓库里的 `taskbar_size.ini` 中 `[StartBtn] Bmp0~2` 是作者机器的绝对路径，克隆到别的机器后请在界面里重新导入三态图，或把三条路径改成自己的实际路径。
 
 ## 配置 `taskbar_size.ini`
 
