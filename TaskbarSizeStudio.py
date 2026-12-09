@@ -71,6 +71,91 @@ PAGE_READWRITE = 0x04
 kernel32 = ctypes.windll.kernel32
 user32 = ctypes.windll.user32
 
+# ---- ctypes 签名（x64 下不声明 restype，64 位指针会被截成 int32）----
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+kernel32.VirtualAllocEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t,
+                                    wintypes.DWORD, wintypes.DWORD]
+kernel32.VirtualAllocEx.restype = ctypes.c_void_p
+kernel32.VirtualFreeEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p,
+                                   ctypes.c_size_t, wintypes.DWORD]
+kernel32.VirtualFreeEx.restype = wintypes.BOOL
+kernel32.WriteProcessMemory.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+                                        ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+kernel32.WriteProcessMemory.restype = wintypes.BOOL
+kernel32.LoadLibraryW.argtypes = [wintypes.LPCWSTR]
+kernel32.LoadLibraryW.restype = ctypes.c_void_p
+kernel32.CreateRemoteThread.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t,
+                                        ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD,
+                                        ctypes.POINTER(wintypes.DWORD)]
+kernel32.CreateRemoteThread.restype = wintypes.HANDLE
+kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.WaitForSingleObject.restype = wintypes.DWORD
+kernel32.GetExitCodeThread.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+kernel32.GetExitCodeThread.restype = wintypes.BOOL
+kernel32.GetLastError.restype = wintypes.DWORD
+user32.FindWindowW.restype = wintypes.HWND
+user32.FindWindowExW.restype = wintypes.HWND
+user32.SendMessageW.restype = ctypes.c_ssize_t
+user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+
+# 最近一次自动注入失败的原因（供界面提示；空 = 没有失败）
+LAST_INJECT_ERRORS = []
+
+
+def _write_text_atomic(path, text, encoding="mbcs"):
+    """原子写：先写临时文件再 os.replace，避免 DLL 轮询读到半截内容。
+    encoding 用 mbcs（GBK）是为了让中文目录的 BMP 路径不被丢弃。"""
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w", encoding=encoding, errors="replace", newline="") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _read_ini_text():
+    try:
+        with open(INI, "r", encoding="mbcs", errors="ignore") as f:
+            return f.read()
+    except Exception:
+        return ""
+
+
+def _update_section_keys(section, updates):
+    """段落感知地改 ini：只动指定段里的指定键，缺键则补在该段末尾。
+    section 形如 "Diag"；updates 形如 [("Patch", "1")]。"""
+    lines = _read_ini_text().splitlines()
+    want = "[%s]" % section.lower()
+    out, in_sec, seen, sec_end = [], False, set(), None
+    keys = {k.lower() for k, _ in updates}
+    for line in lines:
+        s = line.strip()
+        if s.startswith("["):
+            if in_sec and sec_end is None:
+                sec_end = len(out)
+            in_sec = (s.lower() == want)
+            out.append(line)
+            continue
+        if in_sec and "=" in s:
+            k = s.split("=", 1)[0].strip().lower()
+            if k in keys and k not in seen:
+                val = dict((kk.lower(), vv) for kk, vv in updates)[k]
+                out.append("%s=%s" % (s.split("=", 1)[0].strip(), val))
+                seen.add(k)
+                continue
+        out.append(line)
+    if sec_end is None:
+        sec_end = len(out)
+    add = ["%s=%s" % (k, v) for k, v in updates if k.lower() not in seen]
+    if not any(l.strip().lower() == want for l in out):
+        out.extend(["", "[%s]" % section] + add)
+    else:
+        out[sec_end:sec_end] = add
+    _write_text_atomic(INI, "\n".join(out).rstrip() + "\n")
+
 
 def find_explorer_pid():
     """通过 Shell_TrayWnd 找到 explorer.exe 的 PID。"""
@@ -88,10 +173,9 @@ def dll_loaded_in_explorer(dll_path=None):
     pid = find_explorer_pid()
     if not pid:
         return False, None
-    try:
-        import psutil  # noqa: F401  仅用于确认可用
-    except Exception:
-        return None, pid
+    # 注：这里只用系统 psapi.EnumProcessModules，不依赖 psutil。
+    # 早前用 `import psutil` 当探针，没装 psutil 的机器会返回 None，
+    # 而 ensure_combo 把 None 当"已注入"跳过 → 自动注入静默失效。
     # EnumProcessModules 必须持有 PROCESS_VM_READ(0x0010)，否则枚举失败误报"未注入"
     hproc = kernel32.OpenProcess(0x1000 | 0x0400 | 0x0010, False, pid)  # QUERY_LIMITED_INFO | QUERY_INFO | VM_READ
     if not hproc:
@@ -126,7 +210,8 @@ def dll_loaded_in_explorer(dll_path=None):
 
 
 def inject_dll(pid, dll_path):
-    """CreateRemoteThread + LoadLibraryW 注入 DLL。"""
+    """CreateRemoteThread + LoadLibraryW 注入 DLL，并用线程退出码校验结果。
+    LoadLibraryW 的返回值就是模块基址：0 表示失败（位数不符/依赖缺失/被拦截）。"""
     hproc = kernel32.OpenProcess(PROCESS_ALL_ACCESS, False, pid)
     if not hproc:
         return False, "OpenProcess 失败（可能被安全软件拦截或权限不足）"
@@ -139,30 +224,41 @@ def inject_dll(pid, dll_path):
         return False, "VirtualAllocEx 失败"
 
     written = ctypes.c_size_t(0)
-    ok = kernel32.WriteProcessMemory(hproc, remote, path_buf, size, ctypes.byref(written))
+    ok = kernel32.WriteProcessMemory(hproc, remote, ctypes.cast(path_buf, ctypes.c_void_p),
+                                     size, ctypes.byref(written))
     if not ok:
         kernel32.VirtualFreeEx(hproc, remote, 0, 0x8000)
         kernel32.CloseHandle(hproc)
         return False, "WriteProcessMemory 失败"
 
-    load_lib = kernel32.LoadLibraryW
-    thread = kernel32.CreateRemoteThread(hproc, None, 0, load_lib, remote, 0, None)
+    thread = kernel32.CreateRemoteThread(hproc, None, 0, kernel32.LoadLibraryW, remote, 0, None)
     if not thread:
         kernel32.VirtualFreeEx(hproc, remote, 0, 0x8000)
         kernel32.CloseHandle(hproc)
         return False, "CreateRemoteThread 失败"
 
     kernel32.WaitForSingleObject(thread, 5000)
+    code = wintypes.DWORD(0)
+    kernel32.GetExitCodeThread(thread, ctypes.byref(code))
     kernel32.CloseHandle(thread)
     kernel32.VirtualFreeEx(hproc, remote, 0, 0x8000)
+
+    if not code.value:
+        err = kernel32.GetLastError()
+        kernel32.CloseHandle(hproc)
+        return False, "LoadLibrary 返回 0（错误码 %d）" % err
+    # 复查：真的在模块列表里才算成功（防止 LoadLibrary 成功但 DLL 立刻自卸载）
+    loaded, _ = dll_loaded_in_explorer(dll_path)
     kernel32.CloseHandle(hproc)
+    if loaded is False:
+        return False, "注入后复查未找到该模块"
     return True, "注入成功"
 
 
 def _read_start_section():
     """读 ini 的 [StartBtn] 段；没有返回 None。"""
     try:
-        with open(INI, "r", encoding="ascii", errors="ignore") as f:
+        with open(INI, "r", encoding="mbcs", errors="ignore") as f:
             content = f.read()
     except Exception:
         return None
@@ -207,9 +303,7 @@ def write_ini(icon_size, tray_rows=0):
              "FixClick=1",
              "FixJump=1",
              ""]
-    with open(INI, "w", encoding="ascii", errors="ignore") as f:
-        f.write("\n".join(lines) + "\n")
-        f.write("\n".join(start_sec) + "\n")
+    _write_text_atomic(INI, "\n".join(lines) + "\n" + "\n".join(start_sec) + "\n")
 
 
 def set_start_btn(enabled=None, fit=None, size=None):
@@ -233,7 +327,7 @@ def set_start_btn(enabled=None, fit=None, size=None):
         new.insert(1, "Size=%d" % size)
     # 重写整个 ini（保留其他段）
     try:
-        with open(INI, "r", encoding="ascii", errors="ignore") as f:
+        with open(INI, "r", encoding="mbcs", errors="ignore") as f:
             content = f.read()
     except Exception:
         content = ""
@@ -248,8 +342,7 @@ def set_start_btn(enabled=None, fit=None, size=None):
             continue
         out.append(line)
     body = "\n".join(out).rstrip() + "\n\n" + "\n".join(new) + "\n"
-    with open(INI, "w", encoding="ascii", errors="ignore") as f:
-        f.write(body)
+    _write_text_atomic(INI, body)
 
 
 def read_start_btn():
@@ -454,7 +547,7 @@ def apply_tray_rows(enable, icon_size):
 def read_ini_icon_size():
     """读当前 ini 的 IconSize；读不到返回 None。"""
     try:
-        with open(INI, "r", encoding="ascii", errors="ignore") as f:
+        with open(INI, "r", encoding="mbcs", errors="ignore") as f:
             for line in f:
                 s = line.strip()
                 if s.lower().startswith("iconsize="):
@@ -467,7 +560,7 @@ def read_ini_icon_size():
 def read_ini_tray_rows():
     """读当前 ini 的 TrayRows；读不到返回 None。"""
     try:
-        with open(INI, "r", encoding="ascii", errors="ignore") as f:
+        with open(INI, "r", encoding="mbcs", errors="ignore") as f:
             for line in f:
                 s = line.strip()
                 if s.lower().startswith("trayrows="):
@@ -478,23 +571,26 @@ def read_ini_tray_rows():
 
 
 def ensure_ini_fix_keys():
-    """补齐 [Diag] 修复开关（保留现有 IconSize 等值不动）。"""
-    try:
-        with open(INI, "r", encoding="ascii", errors="ignore") as f:
-            content = f.read()
-    except Exception:
-        content = ""
+    """补齐 [Diag] 修复开关（保留现有 IconSize 等值不动）。
+    注意：必须写进 [Diag] 段内。早前用 open(INI,"a") 追加到文件尾，
+    实际落到 [StartBtn] 段里，v33fix/v27patch 从 [Diag] 读不到 →
+    Patch 取默认 0，点击守卫补丁静默不生效。"""
+    content = _read_ini_text()
     if not content.strip():
         write_ini(read_ini_icon_size() or 55, 2)
         return
-    lines = content.splitlines()
-    missing = []
-    for key in ("Patch", "Freeze", "FixClick"):
-        if not any(l.strip().lower().startswith(key.lower() + "=") for l in lines):
-            missing.append("%s=1" % key)
+    # 只看 [Diag] 段里有没有这些键
+    have, in_diag = set(), False
+    for line in content.splitlines():
+        s = line.strip()
+        if s.startswith("["):
+            in_diag = (s.lower() == "[diag]")
+            continue
+        if in_diag and "=" in s:
+            have.add(s.split("=", 1)[0].strip().lower())
+    missing = [(k, "1") for k in ("Patch", "Freeze", "FixClick") if k.lower() not in have]
     if missing:
-        with open(INI, "a", encoding="ascii") as f:
-            f.write("\n".join(missing) + "\n")
+        _update_section_keys("Diag", missing)
 
 
 def ensure_combo():
@@ -503,17 +599,22 @@ def ensure_combo():
     pid = find_explorer_pid()
     if not pid:
         return [], None
-    injected = []
+    injected, failures = [], []
     for dll in ALL_DLLS:
         if not os.path.exists(dll):
             continue
         loaded, _ = dll_loaded_in_explorer(dll)
-        if loaded is not False:
-            continue  # True（已加载）或 None（检测失败，多半已注入）都跳过
-        ok, _msg = inject_dll(pid, dll)
+        if loaded is True:
+            continue  # 已加载
+        # loaded=False 明确没注入；None 表示查不到模块列表（权限不足），也尝试注入
+        ok, msg = inject_dll(pid, dll)
         if ok:
             injected.append(os.path.basename(dll))
+        else:
+            failures.append("%s：%s" % (os.path.basename(dll), msg))
         time.sleep(0.3)
+    del LAST_INJECT_ERRORS[:]
+    LAST_INJECT_ERRORS.extend(failures)
     if injected:
         ensure_ini_fix_keys()
         notify_explorer()
@@ -886,7 +987,9 @@ def build_gui():
                     for d, f in zip(ALL_DLLS, flags) if f is False]
             status_var.set("状态：缺 %s（PID=%s）" % ("、".join(miss), pid))
         else:
-            status_var.set("状态：未知（未安装 psutil，注入按钮仍可用）")
+            status_var.set("状态：未知（模块列表查询失败，注入按钮仍可用）")
+        if LAST_INJECT_ERRORS:
+            status_var.set(status_var.get() + " ｜ 注入失败：" + "；".join(LAST_INJECT_ERRORS[:2]))
         root.after(2000, refresh_status)
     refresh_status()
     _refresh_start_chk()  # 初始化同步开始按钮勾选框+大小滑块（以 ini 为准）

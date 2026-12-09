@@ -104,3 +104,28 @@ taskbar_size.ini            配置
 start_btn_0/1/2.bmp         开始按钮三态图
 src/                        上述 DLL 的 C 源码
 ```
+
+## 变更记录
+
+### 2026-12-10（Code review 后修复 P0）
+- 去掉 `import psutil` 探针：此前没装 psutil 的机器 `dll_loaded_in_explorer` 返回 `None`，
+  `ensure_combo()` 把它当“已注入”跳过，导致“打开即生效”完全静默失效。
+- `taskbar_hook_v12r15.c`：`g_sub[8]` → `g_sub[16]`。实际注册 9 个 tag，第 9 个 `tag12`
+  （MSTaskSwWClass）会被静默丢弃，`FIXJUMP/BAND` 分支失效 → 任务按钮区被推成方块；
+  现在按 `sizeof` 判界，溢出时写 `SUB SLOT OVERFLOW` 日志。
+- ini 改为原子写（临时文件 + `os.replace`），消除 120/250ms 轮询读到半截内容导致的
+  图标/双排/按钮闪烁。
+- ctypes 补齐 `VirtualAllocEx / CreateRemoteThread / WriteProcessMemory` 等
+  `argtypes/restype`，避免 x64 下 64 位指针被截断。
+- 注入改为用 `GetExitCodeThread`（LoadLibrary 返回值）判定成功，并复查模块列表，
+  失败时在状态栏显示原因，不再一律报“注入成功”。
+- `ensure_ini_fix_keys()` 改为段落感知写入 `[Diag]`：此前追加到文件尾实际落进
+  `[StartBtn]`，`Patch` 读不到默认值 0，点击守卫补丁静默不生效。
+- ini 读写编码由 `ascii(ignore)` 改为 `mbcs`，中文目录下的 BMP 路径不再被丢弃。
+
+### 待办（未修）
+- `taskbar_hook_start_v7.c` / `taskbar_hook_v33fix.c` 的补丁写入仍缺
+  `SizeOfImage` 上界校验与 `VirtualProtect` 返回值检查（tcc 不支持 `__try`，需改用纯校验或 VEH）。
+- `MulDiv` 热路径里的 ini 读取未加缓存；`[Diag] Log=2` 无行数上限。
+- DPI 换算仍有三处写死 `1.5`；`START_SIZE_MIN/MAX` 按 150% 反推。
+- `v12r15.c` 中 `InstallSPHook` 等约 220 行死代码未清。

@@ -59,7 +59,10 @@ extern LONG_PTR WINAPI SetWindowLongPtrW(HWND, int, LONG_PTR);
 
 typedef LRESULT (CALLBACK *WNP)(HWND, UINT, WPARAM, LPARAM);
 typedef struct { HWND hwnd; int tag; } SUB;
-static SUB g_sub[8];
+/* v12r26: 实际注册 9 个 tag（3,4,1,7,8,9,10,11,12），原来的 [8] 会把 tag12
+ * 静默丢掉 -> FIXJUMP/BAND tsw 分支失效，任务按钮区被推成方块。
+ * 扩到 16 并按 sizeof 判界，丢弃时必须留日志，避免再次静默失效。 */
+static SUB g_sub[16];
 static int g_nsub = 0;
 static volatile LONG g_log = 0, g_lines = 0;
 static int g_ever = 0;
@@ -718,7 +721,11 @@ static void Hook(HWND h, int tag, HWND parent)
             return;
         }
     }
-    if (g_nsub >= 8) return;
+    if (g_nsub >= (int)(sizeof g_sub / sizeof g_sub[0])) {
+        Logf("SUB SLOT OVERFLOW tag=%d (max=%d)", tag,
+             (int)(sizeof g_sub / sizeof g_sub[0]));
+        return;
+    }
     g_sub[g_nsub].hwnd = h; g_sub[g_nsub].tag = tag;
     {
         BOOL ok = FALSE;
