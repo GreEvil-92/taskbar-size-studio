@@ -169,7 +169,10 @@ BOOL APIENTRY DllMain(HMODULE hMod, DWORD reason, LPVOID lpRes)
             strcat(g_ini, "taskbar_size.ini");
         }
         InitializeCriticalSection(&g_cs);
-        CreateThread(NULL, 0, Monitor, NULL, 0, NULL);
+        {
+            HANDLE thread = CreateThread(NULL, 0, Monitor, NULL, 0, NULL);
+            if (thread) CloseHandle(thread);
+        }
     }
     return TRUE;
 }

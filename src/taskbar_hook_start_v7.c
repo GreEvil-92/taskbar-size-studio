@@ -29,6 +29,7 @@
 #include <stdarg.h>
 #include <string.h>
 DWORD WINAPI timeBeginPeriod(UINT);
+DWORD WINAPI timeEndPeriod(UINT);
 
 typedef BOOL (WINAPI *ALPHABLEND)(HDC, int, int, int, int, HDC,
                                   int, int, int, int, BLENDFUNCTION);
@@ -69,7 +70,7 @@ static COLORREF g_bg = RGB(32, 51, 64);
 static int g_enabled = 0, g_fit = 1, g_lastEnabled = -1;
 static int g_tracking = 0;
 static ALPHABLEND pAlpha = NULL;
-static HANDLE g_started = NULL;
+static int g_timerStarted = 0;
 static int g_size = 0;
 /* v7h: 底色填充比例 (0-256)。实测规律：屏幕色 = FillRect色 + 任务栏原生色。
  * explorer 原生按钮底色层会透上来与我们填的底色相加，故要匹配任务栏色
@@ -751,7 +752,7 @@ static void AssertSize(void)
 static DWORD WINAPI FastGuard(LPVOID lp)
 {
     (void)lp;
-    timeBeginPeriod(1);   /* make Sleep(1) real 1 ms */
+    if (timeBeginPeriod(1) == 0) g_timerStarted = 1;  /* make Sleep(1) real 1 ms */
     /* v7: try to arm the in-thread message hook first (no race), the
      * polling loop below is only a safety net now */
     InstallCwpHook();
@@ -895,8 +896,19 @@ BOOL APIENTRY DllMain(HMODULE hMod, DWORD reason, LPVOID r)
                                         "GetDpiForWindow");
         LoadBmp(0); LoadBmp(1); LoadBmp(2);
         SampleBg();
-        g_started = CreateThread(NULL, 0, Monitor, NULL, 0, NULL);
-        g_started = CreateThread(NULL, 0, FastGuard, NULL, 0, NULL);
+        {
+            HANDLE thread = CreateThread(NULL, 0, Monitor, NULL, 0, NULL);
+            if (thread) CloseHandle(thread);
+        }
+        {
+            HANDLE thread = CreateThread(NULL, 0, FastGuard, NULL, 0, NULL);
+            if (thread) CloseHandle(thread);
+        }
+    } else if (reason == DLL_PROCESS_DETACH) {
+        if (g_timerStarted) {
+            timeEndPeriod(1);
+            g_timerStarted = 0;
+        }
     }
     return TRUE;
 }

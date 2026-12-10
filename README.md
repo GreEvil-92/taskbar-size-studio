@@ -193,6 +193,14 @@ tcc 不支持 `__try/__except`，所以不用 SEH，改成**纯校验**：写内
 - `taskbar_hook_v12r21.dll` 已重新编译：x64，39424 → 35840 字节；
   新 DLL 中已不含死代码日志字符串。
 
+### 2026-12-10（修复 #16：线程句柄与计时器精度配对）
+- 所有 `CreateThread` 返回的句柄都在线程启动后立即 `CloseHandle`，线程本身继续运行；
+  覆盖 `start_v7` 的两个线程，以及 `v8size`、`v12r15`、`v27patch`、`v33fix` 的工作线程。
+- `start_v7` 删除被两个线程覆写的 `g_started`，改为局部句柄及时关闭。
+- `timeBeginPeriod(1)` 仅在成功时记录状态，`DLL_PROCESS_DETACH` 中调用对应的
+  `timeEndPeriod(1)`，避免 DLL 生命周期内持续占用 1ms 系统定时器精度。
+- 五个 DLL 均已重新编译并验证为 x64；`start_v7` 的导入表中同时存在
+  `timeBeginPeriod` / `timeEndPeriod`。
+
 ### 待办（未修）
-- `start_v7.c` 的线程句柄与 `timeBeginPeriod` 配对问题（#16）。
 - 还原默认时的 `taskkill` 范围问题（#18）。

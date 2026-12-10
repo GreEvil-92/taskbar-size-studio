@@ -197,7 +197,10 @@ static DWORD WINAPI InstallHookThread(LPVOID lp)
         }
     }
     LoadConfig();                       /* 注入即按当前 ini 生效，不用等轮询 */
-    CreateThread(NULL, 0, ConfigThread, NULL, 0, NULL);
+    {
+        HANDLE thread = CreateThread(NULL, 0, ConfigThread, NULL, 0, NULL);
+        if (thread) CloseHandle(thread);
+    }
     return 0;
 }
 
@@ -207,7 +210,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved)
         g_hDll = hModule;
         DisableThreadLibraryCalls(hModule);
         Paths();
-        CreateThread(NULL, 0, InstallHookThread, NULL, 0, NULL);
+        {
+            HANDLE thread = CreateThread(NULL, 0, InstallHookThread, NULL, 0, NULL);
+            if (thread) CloseHandle(thread);
+        }
     }
     return TRUE;
 }
