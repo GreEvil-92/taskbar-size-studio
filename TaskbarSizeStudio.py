@@ -508,9 +508,13 @@ def restart_explorer():
                        timeout=10, check=False)
     except (OSError, subprocess.SubprocessError):
         return False
-    time.sleep(2)
-    if find_explorer_pid() is None:
-        subprocess.Popen(["explorer.exe"])
+    # explorer 由系统延迟重启，忙时可能超过 2 秒；先等待，避免重复启动。
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        if find_explorer_pid() is not None:
+            return True
+        time.sleep(0.25)
+    subprocess.Popen(["explorer.exe"])
     return True
 
 
