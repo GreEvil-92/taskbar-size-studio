@@ -185,5 +185,14 @@ tcc 不支持 `__try/__except`，所以不用 SEH，改成**纯校验**：写内
 - 验证：Python 语法检查通过；96/120/144/192/240/288 DPI 区间单测通过；
   `taskbar_hook_start_v7.dll` 已用 tcc 重新编译。
 
+### 2026-12-10（修复 #12：删除未使用的 SetWindowPos IAT hook）
+- 删除从未调用的 `InstallSPHook` / `HookSP` / `SPLog`，以及仅它们使用的
+  模块枚举、调用者解析、IAT 查找和 RVA/全局变量，共 179 行。
+- 保留 `CalcGeom`：当前 `WM_WINDOWPOSCHANGING`、`TrayWantWidth` 和监控线程仍在调用。
+- 生效路径不变，仍是 `WM_WINDOWPOSCHANGING` 改写 + 监控线程绝对坐标校正。
+- `taskbar_hook_v12r21.dll` 已重新编译：x64，39424 → 35840 字节；
+  新 DLL 中已不含死代码日志字符串。
+
 ### 待办（未修）
-- `v12r15.c` 中 `InstallSPHook` 等约 220 行死代码未清。
+- `start_v7.c` 的线程句柄与 `timeBeginPeriod` 配对问题（#16）。
+- 还原默认时的 `taskkill` 范围问题（#18）。
