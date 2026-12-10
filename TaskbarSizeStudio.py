@@ -498,12 +498,20 @@ def notify_explorer():
 
 
 def restart_explorer():
-    """彻底卸载所有 hook：结束 explorer，由系统自动重启。"""
-    subprocess.run(["taskkill", "/f", "/im", "explorer.exe"],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    """只结束任务栏所属 explorer，绝不按进程名结束其他 explorer 窗口。"""
+    pid = find_explorer_pid()
+    if not pid or pid == os.getpid():
+        return False
+    try:
+        subprocess.run(["taskkill", "/f", "/pid", str(pid)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
     time.sleep(2)
     if find_explorer_pid() is None:
         subprocess.Popen(["explorer.exe"])
+    return True
 
 
 def save_state(state):
