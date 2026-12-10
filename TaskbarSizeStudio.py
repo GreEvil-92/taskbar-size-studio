@@ -357,9 +357,17 @@ def read_start_btn():
     return (d.get("enabled", "0") == "1", d.get("fit", "1") == "1", follow)
 
 
-# 开始按钮独立大小滑动条的逻辑像素范围（物理 = 逻辑 × DPI/96，本系统 150% → ×1.5）
-# 下限 48 → 物理 72（DLL 内 wantGlyph 下限）；上限 56 → 物理 84（任务栏原生高度，超过则图标被拉变形）
-START_SIZE_MIN, START_SIZE_MAX = 48, 56
+# 开始按钮固定大小的物理像素目标区间。DLL 最终按 MulDiv(logical, dpi, 96)
+# 换算，因此滑块必须按当前 DPI 反推逻辑值，不能写死 150% 下的 48~56。
+START_PHYS_MIN, START_PHYS_MAX = 72, 84
+
+
+def start_size_bounds(dpi):
+    """按 DPI 把物理目标区间反推为滑块使用的逻辑像素区间。"""
+    scale = max(1, int(dpi)) / 96.0
+    lo = max(1, int(round(START_PHYS_MIN / scale)))
+    hi = max(lo, int(round(START_PHYS_MAX / scale)))
+    return lo, hi
 
 
 def read_start_size():
@@ -654,8 +662,11 @@ def build_gui():
     # 但几何/间距是像素单位，需按 DPI 放大，否则窗口和控件视觉上缩小 1/3。
     _dpi = root.winfo_fpixels('1i')
     _scale = _dpi / 96.0
+    start_size_min, start_size_max = start_size_bounds(_dpi)
     def px(v):
         return max(1, int(round(v * _scale)))
+    def phys(v):
+        return px(v)
     root.title("任务栏尺寸调节工作室 v3.6")
     root.geometry(f"{px(470)}x{px(680)}")
     root.resizable(False, False)
@@ -738,8 +749,8 @@ def build_gui():
     startsize_var = tk.BooleanVar(value=ini_start_follow)
     # 滑块初值：固定大小用它本身；跟随模式用中间值占位（勾选时不生效）
     start_size_var = tk.IntVar(
-        value=_ini_size if _ini_size >= START_SIZE_MIN
-        else (START_SIZE_MIN + START_SIZE_MAX) // 2)
+        value=_ini_size if start_size_min <= _ini_size <= start_size_max
+        else (start_size_min + start_size_max) // 2)
 
     # 方式一：三连图
     striprow = ttk.Frame(frm); striprow.pack(fill="x", pady=(px(2), px(0)))
@@ -788,7 +799,7 @@ def build_gui():
     ttk.Label(size_row, text="按钮大小", font=("Microsoft YaHei", 9)).pack(
         side="left", padx=(px(3), px(4)))
     size_scale = ttk.Scale(
-        size_row, from_=START_SIZE_MIN, to=START_SIZE_MAX, orient="horizontal",
+        size_row, from_=start_size_min, to=start_size_max, orient="horizontal",
         variable=start_size_var, length=px(200),
         command=lambda v: ui_start_size_scale())
     size_scale.pack(side="left")
@@ -797,19 +808,23 @@ def build_gui():
     size_val_lbl.pack(side="left", padx=px(6))
 
     def _update_size_lbl():
-        """刷新数值标签：显示逻辑像素 → 物理像素，并标注 1:1 基准。"""
+        """刷新数值标签：显示逻辑像素、真实物理像素和当前 DPI。"""
         v = int(round(start_size_var.get()))
-        phys = int(round(v * 1.5))  # 本系统 150% 缩放（DPI 144/96）
-        note = "  =原图1:1" if phys == 80 else ""
-        size_val_lbl.config(text="%d → %dpx%s" % (v, phys, note))
+        physical = phys(v)
+        note = "  =原图1:1" if physical == 80 else ""
+        size_val_lbl.config(text="%d → %dpx（DPI %d）%s" %
+                            (v, physical, _dpi, note))
 
     def _refresh_start_chk():
         """以 ini 为准同步勾选框和滑块，避免「点了反而关掉」的陷阱。"""
         en, _fit, _follow = read_start_btn()
         start_var.set(en)
         sz = read_start_size()
-        if sz >= START_SIZE_MIN:
+        if start_size_min <= sz <= start_size_max:
             start_size_var.set(sz)
+        elif sz > 0:
+            start_size_var.set(max(start_size_min,
+                                   min(start_size_max, sz)))
         startsize_var.set(_follow)
         if _follow:
             size_scale.config(state="disabled")
@@ -877,8 +892,8 @@ def build_gui():
             v = int(round(start_size_var.get()))
             set_start_btn(size=v)
             size_scale.config(state="normal")
-            status_var.set("状态：按钮固定大小 %d 逻辑px（约 %d 物理px），1 秒内生效" %
-                           (v, int(round(v * 1.5))))
+            status_var.set("状态：按钮固定大小 %d 逻辑px（%d 物理px，DPI %d），1 秒内生效" %
+                           (v, phys(v), _dpi))
         _update_size_lbl()
 
     def ui_start_size_scale():
@@ -886,11 +901,13 @@ def build_gui():
         if startsize_var.get():
             startsize_var.set(False)
             size_scale.config(state="normal")
-        v = max(START_SIZE_MIN, min(START_SIZE_MAX, int(round(start_size_var.get()))))
+        v = max(start_size_min,
+                min(start_size_max, int(round(start_size_var.get()))))
+        start_size_var.set(v)
         set_start_btn(size=v)
         _update_size_lbl()
-        status_var.set("状态：按钮大小 %d 逻辑px（约 %d 物理px），1 秒内生效" %
-                       (v, int(round(v * 1.5))))
+        status_var.set("状态：按钮大小 %d 逻辑px（%d 物理px，DPI %d），1 秒内生效" %
+                       (v, phys(v), _dpi))
     # DLL 每 1s 轮询 ini，改键后 1s 内生效，无需手动刷新
 
     def do_inject():

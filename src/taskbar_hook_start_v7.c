@@ -843,7 +843,10 @@ static DWORD WINAPI Monitor(LPVOID lp)
         else
             logical = g_size;
         wantGlyph = 0;
-        if (g_enabled && logical >= 36 && g_hStart) {
+        /* Fixed Size is already converted from a physical-pixel target by
+         * Studio using the current DPI, so it may legitimately be < 36 at
+         * 240%+.  Keep the old 36 logical-pixel guard only for follow mode. */
+        if (g_enabled && (g_size > 0 || logical >= 36) && g_hStart) {
             wantGlyph = MulDiv(logical, (int)DpiOf(), 96);
             if (wantGlyph < 72) wantGlyph = 72;
         }
