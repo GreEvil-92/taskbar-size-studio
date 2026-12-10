@@ -679,17 +679,41 @@ def build_gui():
         return max(1, int(round(v * _scale)))
     def phys(v):
         return px(v)
-    root.title("任务栏尺寸调节工作室 v3.6")
+    root.title("任务栏尺寸调节工作室 v3.7")
     root.geometry(f"{px(470)}x{px(680)}")
-    root.resizable(False, False)
+    root.minsize(px(430), px(320))
 
-    frm = ttk.Frame(root, padding=px(16))
-    frm.pack(fill="both", expand=True)
+    # 内容放在可滚动 Canvas 中：窗口可自由缩放，缩小高度也不会截断底部按钮。
+    host = ttk.Frame(root)
+    host.pack(fill="both", expand=True)
+    canvas = tk.Canvas(host, highlightthickness=0, borderwidth=0)
+    scrollbar = ttk.Scrollbar(host, orient="vertical", command=canvas.yview)
+    canvas.configure(yscrollcommand=scrollbar.set)
+    scrollbar.pack(side="right", fill="y")
+    canvas.pack(side="left", fill="both", expand=True)
+    frm = ttk.Frame(canvas, padding=px(16))
+    content_window = canvas.create_window((0, 0), window=frm, anchor="nw")
+    wrap_labels = []
+
+    def _update_content_width(event):
+        width = max(1, event.width)
+        canvas.itemconfigure(content_window, width=width)
+        wrap = max(px(120), width - px(32))
+        for label in wrap_labels:
+            label.configure(wraplength=wrap)
+        icon_scale.configure(length=max(px(120), width - px(40)))
+
+    def _update_scrollregion(event):
+        canvas.configure(scrollregion=canvas.bbox("all"))
+
+    canvas.bind("<Configure>", _update_content_width)
+    frm.bind("<Configure>", _update_scrollregion)
 
     ttk.Label(frm, text="Win10 任务栏图标连续调节", font=("Microsoft YaHei", 15, "bold")).pack(anchor="w")
-    ttk.Label(frm, text="图标 hook v6 · 双排 hook v12r · 点击修复 v27patch2+v33fix2 · 开始按钮 start_v7（生产五件套）",
-              font=("Microsoft YaHei", 9), foreground="#666",
-              wraplength=px(440)).pack(anchor="w", pady=(px(2), px(4)))
+    module_lbl = ttk.Label(frm, text="图标 hook v6 · 双排 hook v12r · 点击修复 v27patch2+v33fix2 · 开始按钮 start_v7（生产五件套）",
+                           font=("Microsoft YaHei", 9), foreground="#666")
+    module_lbl.pack(anchor="w", pady=(px(2), px(4)))
+    wrap_labels.append(module_lbl)
     ttk.Label(frm, text="图标 36~64px 连续生效（单排高度 = 图标 + 8px）",
               font=("Microsoft YaHei", 9), foreground="#666").pack(anchor="w", pady=(px(0), px(12)))
 
@@ -700,7 +724,9 @@ def build_gui():
             value="状态：已自动注入 %s（explorer PID=%s）" % (_names, auto_pid))
     else:
         status_var = tk.StringVar(value="状态：检测中…")
-    ttk.Label(frm, textvariable=status_var, font=("Microsoft YaHei", 10)).pack(anchor="w", pady=(px(0), px(10)))
+    status_lbl = ttk.Label(frm, textvariable=status_var, font=("Microsoft YaHei", 10), anchor="w", justify="left")
+    status_lbl.pack(fill="x", pady=(px(0), px(10)))
+    wrap_labels.append(status_lbl)
 
     # 图标大小
     icon_var = tk.IntVar(value=state.get("icon_size", 36))
@@ -751,8 +777,10 @@ def build_gui():
     # ---------------- 开始按钮替换（start 系列） ----------------
     ttk.Separator(frm).pack(fill="x", pady=(px(10), px(4)))
     ttk.Label(frm, text="开始按钮替换", font=("Microsoft YaHei", 12, "bold")).pack(anchor="w")
-    ttk.Label(frm, text="三态：普通 / 悬停 / 按下。任一导入方式完成后自动启用。",
-              font=("Microsoft YaHei", 9), foreground="#666").pack(anchor="w", pady=(px(0), px(4)))
+    start_desc_lbl = ttk.Label(frm, text="三态：普通 / 悬停 / 按下。任一导入方式完成后自动启用。",
+                               font=("Microsoft YaHei", 9), foreground="#666", anchor="w", justify="left")
+    start_desc_lbl.pack(fill="x", pady=(px(0), px(4)))
+    wrap_labels.append(start_desc_lbl)
 
     ini_start_en, ini_start_fit, ini_start_follow = read_start_btn()
     _ini_size = read_start_size()
@@ -771,8 +799,8 @@ def build_gui():
     ttk.Button(striprow, text="导入三连图（1张含3态连续图案）",
                command=lambda: ui_import_strip()).pack(side="left")
     strip_lbl = ttk.Label(striprow, text="", font=("Microsoft YaHei", 8),
-                          foreground="#888")
-    strip_lbl.pack(side="left", padx=px(6))
+                          foreground="#888", anchor="w", justify="left", wraplength=px(180))
+    strip_lbl.pack(side="left", fill="x", expand=True, padx=px(6))
 
     # 方式二：3 张图（每态独立选择）
     ttk.Label(frm, text="方式二", font=("Microsoft YaHei", 9, "bold"),
@@ -781,14 +809,16 @@ def build_gui():
     picked_lbls = []
     names3 = ["普通", "悬停", "按下"]
     pickfrm = ttk.Frame(frm); pickfrm.pack(fill="x", pady=(px(2), px(0)))
+    pickfrm.columnconfigure((0, 1, 2), weight=1, uniform="states")
     for i in range(3):
-        col = ttk.Frame(pickfrm); col.pack(side="left", padx=(px(0), px(10)))
+        col = ttk.Frame(pickfrm)
+        col.grid(row=0, column=i, sticky="ew", padx=(0, px(6)))
         ttk.Label(col, text=names3[i], font=("Microsoft YaHei", 9)).pack(anchor="w")
         ttk.Button(col, text="选择图片…", width=10,
                    command=lambda i=i: ui_pick_one(i)).pack(anchor="w", pady=px(2))
         lbl = ttk.Label(col, text="未选择", font=("Microsoft YaHei", 8),
-                        foreground="#999", width=14)
-        lbl.pack(anchor="w")
+                        foreground="#999", width=14, anchor="w")
+        lbl.pack(anchor="w", fill="x")
         picked_lbls.append(lbl)
 
     startrow2 = ttk.Frame(frm); startrow2.pack(fill="x", pady=(px(8), px(0)))
@@ -800,6 +830,15 @@ def build_gui():
         startrow2, text="等比居中（取消=拉伸铺满）", variable=startfit_var,
         command=lambda: ui_start_fit())
     fit_chk.pack(side="left", padx=px(12))
+    # 窄窗口时自动把两个选项分成两行，避免固定横排挤压文字。
+    def _arrange_start_options(event):
+        if startrow2.winfo_width() >= start_chk.winfo_reqwidth() + fit_chk.winfo_reqwidth() + px(24):
+            start_chk.pack_configure(side="left")
+            fit_chk.pack_configure(side="left")
+        else:
+            start_chk.pack_configure(side="top", anchor="w")
+            fit_chk.pack_configure(side="top", anchor="w")
+    startrow2.bind("<Configure>", _arrange_start_options)
 
     startrow3 = ttk.Frame(frm); startrow3.pack(fill="x", pady=(px(4), px(0)))
     ttk.Checkbutton(
@@ -1002,9 +1041,23 @@ def build_gui():
     ttk.Button(btnfrm2, text="还原默认", command=do_restore).pack(side="left", padx=px(3))
     ttk.Button(btnfrm2, text="卸载 Hook", command=do_uninstall).pack(side="left", padx=px(3))
 
-    ttk.Label(frm, text=("提示：>32px 为放大渲染，可能略模糊。托盘双排基于 explorer 竖放布局引擎，"
-                         "开关即时生效且完全可逆；关闭 Studio 后 ini 仍由 v12r 轮询维持。"),
-              font=("Microsoft YaHei", 8), foreground="#999", wraplength=px(430)).pack(anchor="w", pady=(px(12), px(0)))
+    hint_lbl = ttk.Label(frm, text=("提示：>32px 为放大渲染，可能略模糊。托盘双排基于 explorer 竖放布局引擎，"
+                                   "开关即时生效且完全可逆；关闭 Studio 后 ini 仍由 v12r 轮询维持。"),
+                         font=("Microsoft YaHei", 8), foreground="#999", anchor="w", justify="left")
+    hint_lbl.pack(fill="x", pady=(px(12), px(0)))
+    wrap_labels.append(hint_lbl)
+
+    def _scroll_mousewheel(event):
+        if event.delta:
+            canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+        return "break"
+
+    def _bind_wheel(widget):
+        widget.bind("<MouseWheel>", _scroll_mousewheel, add="+")
+        for child in widget.winfo_children():
+            _bind_wheel(child)
+
+    _bind_wheel(host)
 
     def refresh_status():
         flags = [dll_loaded_in_explorer(d)[0] for d in ALL_DLLS]
