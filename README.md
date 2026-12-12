@@ -24,6 +24,23 @@ Windows 10（19045）任务栏尺寸与外观调节工具：**连续调节任务
 - 需要以能写 `explorer.exe` 内存的权限运行；部分安全软件会拦截远程线程注入。
 - 仓库里的 `taskbar_size.ini` 中 `[StartBtn] Bmp0~2` 是作者机器的绝对路径，克隆到别的机器后请在界面里重新导入三态图，或把三条路径改成自己的实际路径。
 
+## 开机自启动与后台注入
+
+界面底部新增「开机自动启动（登录后后台静默注入）」。勾选后写入当前用户的
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，登录时用 `pythonw.exe`
+运行 `--background`：等待 explorer 就绪、检查并补齐 5 个 DLL，然后自动退出，不显示窗口。
+
+也可用命令行管理：
+
+```
+python TaskbarSizeStudio.py --install-startup
+python TaskbarSizeStudio.py --uninstall-startup
+python TaskbarSizeStudio.py --background
+```
+
+后台运行日志位于同目录 `taskbar_studio_background.log`。点击「卸载 Hook」会同时关闭开机自启动，
+避免下次登录又重新注入。
+
 ## 配置 `taskbar_size.ini`
 
 ```ini
@@ -201,5 +218,11 @@ tcc 不支持 `__try/__except`，所以不用 SEH，改成**纯校验**：写内
   `timeEndPeriod(1)`，避免 DLL 生命周期内持续占用 1ms 系统定时器精度。
 - 五个 DLL 均已重新编译并验证为 x64；`start_v7` 的导入表中同时存在
   `timeBeginPeriod` / `timeEndPeriod`。
+
+### 2026-12-12（开机自启动 + 后台静默注入）
+- 新增 `--background`：登录后最多等待 explorer 20 秒，补齐缺失 DLL 后退出，无 GUI、无控制台窗口。
+- 新增 HKCU Run 自启动管理：`--install-startup` / `--uninstall-startup`，界面提供复选框。
+- 使用命名互斥量防止多个后台实例同时注入；运行日志写入 `taskbar_studio_background.log`。
+- 「卸载 Hook」会同时关闭开机自启动，避免下次登录重新注入。
 
 ### 待办（未修）

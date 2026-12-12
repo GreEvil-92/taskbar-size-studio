@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-任务栏尺寸调节工作室 v3.5 —— 生产五件套
+任务栏尺寸调节工作室 v3.8 —— 生产五件套 + 开机后台注入
   taskbar_hook_v6.dll   MulDiv IAT-hook，连续调节任务栏图标尺寸（36~64px）
   taskbar_hook_v12r21.dll 托盘通知区域横向双排（ini [Taskbar] TrayRows 开关）
   taskbar_hook_v27patch2.dll  点击守卫 NOP 补丁
@@ -24,6 +24,7 @@ Win10 19045 专用。
 import ctypes
 from ctypes import wintypes
 import os, sys, json, subprocess, time, struct
+import winreg
 
 
 def _enable_dpi_awareness():
@@ -59,6 +60,9 @@ DLL_START = os.path.join(BASE, "taskbar_hook_start_v7.dll")   # 开始按钮图�
 ALL_DLLS = [DLL, DLL_TRAY, DLL_PATCH, DLL_FIX, DLL_START]  # 生产五件套
 INI = os.path.join(BASE, "taskbar_size.ini")
 STATE = os.path.join(BASE, "taskbar_studio_state.json")
+BACKGROUND_LOG = os.path.join(BASE, "taskbar_studio_background.log")
+STARTUP_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+STARTUP_VALUE = "TaskbarSizeStudio"
 
 # 有效区间：36~64px 连续生效；<=32 系统按默认 40px 高度处理
 ICON_MIN, ICON_MAX = 36, 64
@@ -76,6 +80,10 @@ kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 kernel32.OpenProcess.restype = wintypes.HANDLE
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 kernel32.CloseHandle.restype = wintypes.BOOL
+kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+kernel32.CreateMutexW.restype = wintypes.HANDLE
+kernel32.GetLastError.argtypes = []
+kernel32.GetLastError.restype = wintypes.DWORD
 kernel32.VirtualAllocEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t,
                                     wintypes.DWORD, wintypes.DWORD]
 kernel32.VirtualAllocEx.restype = ctypes.c_void_p
@@ -641,6 +649,90 @@ def ensure_combo():
     return injected, pid
 
 
+# ---------------- 开机自启动 / 后台注入 ----------------
+def _startup_command():
+    """返回无窗口解释器 + 本脚本 + 后台参数的注册表命令。"""
+    pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    interpreter = pythonw if os.path.isfile(pythonw) else sys.executable
+    return subprocess.list2cmdline([interpreter, os.path.abspath(__file__), "--background"])
+
+
+def set_startup(enabled):
+    """仅修改当前用户的 HKCU Run 项，不触碰系统级启动。"""
+    if enabled:
+        command = _startup_command()
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, STARTUP_KEY,
+                                0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, STARTUP_VALUE, 0, winreg.REG_SZ, command)
+        return command
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_KEY,
+                            0, winreg.KEY_SET_VALUE) as key:
+            winreg.DeleteValue(key, STARTUP_VALUE)
+    except FileNotFoundError:
+        pass
+    return None
+
+
+def is_startup_enabled():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_KEY,
+                            0, winreg.KEY_QUERY_VALUE) as key:
+            value, _ = winreg.QueryValueEx(key, STARTUP_VALUE)
+        return bool(value)
+    except OSError:
+        return False
+
+
+def _background_log(message):
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    line = "[%s] %s\n" % (stamp, message)
+    try:
+        if os.path.isfile(BACKGROUND_LOG) and os.path.getsize(BACKGROUND_LOG) > 65536:
+            os.replace(BACKGROUND_LOG, BACKGROUND_LOG + ".old")
+        with open(BACKGROUND_LOG, "a", encoding="utf-8") as f:
+            f.write(line)
+    except Exception:
+        pass
+
+
+def run_background():
+    """登录后等待 explorer 就绪，静默注入一次然后退出。"""
+    mutex_name = "Local\\TaskbarSizeStudio.Background.v1"
+    mutex = kernel32.CreateMutexW(None, False, mutex_name)
+    if not mutex:
+        _background_log("CreateMutex failed; background injection skipped")
+        return 1
+    if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        kernel32.CloseHandle(mutex)
+        return 0
+    try:
+        _background_log("background injection started")
+        deadline = time.monotonic() + 20.0
+        pid = None
+        while time.monotonic() < deadline:
+            pid = find_explorer_pid()
+            if pid:
+                break
+            time.sleep(0.25)
+        if not pid:
+            _background_log("explorer not ready after 20 seconds")
+            return 1
+        injected, pid = ensure_combo()
+        if LAST_INJECT_ERRORS:
+            _background_log("explorer PID=%s; injected=%s; errors=%s" %
+                            (pid, injected, "; ".join(LAST_INJECT_ERRORS)))
+            return 1
+        _background_log("explorer PID=%s; injected=%s; all hooks ready" %
+                        (pid, injected or "none (already loaded)"))
+        return 0
+    except Exception as exc:
+        _background_log("background injection exception: %s" % exc)
+        return 1
+    finally:
+        kernel32.CloseHandle(mutex)
+
+
 # ---------------- GUI ----------------
 def build_gui():
     import tkinter as tk
@@ -679,7 +771,7 @@ def build_gui():
         return max(1, int(round(v * _scale)))
     def phys(v):
         return px(v)
-    root.title("任务栏尺寸调节工作室 v3.7")
+    root.title("任务栏尺寸调节工作室 v3.8")
     root.geometry(f"{px(470)}x{px(680)}")
     root.minsize(px(430), px(320))
 
@@ -1022,7 +1114,13 @@ def build_gui():
         status_var.set("状态：已还原为系统默认（单排）")
 
     def do_uninstall():
-        if not messagebox.askyesno("确认", "卸载将还原默认并重启资源管理器（任务栏会闪一下）。继续？"):
+        if not messagebox.askyesno("确认", "卸载将还原默认、关闭开机自启动并重启资源管理器（任务栏会闪一下）。继续？"):
+            return
+        try:
+            set_startup(False)
+            startup_var.set(False)
+        except OSError as exc:
+            messagebox.showerror("关闭自启动失败", str(exc))
             return
         write_ini(0, 0)
         restart_explorer()
@@ -1031,7 +1129,23 @@ def build_gui():
         save_state(state)
         multi_var.set(False)
         icon_var.set(ICON_MIN)
-        status_var.set("状态：已卸载，explorer 已重启")
+        status_var.set("状态：已卸载，开机自启动已关闭，explorer 已重启")
+
+    startup_var = tk.BooleanVar(value=is_startup_enabled())
+
+    def toggle_startup():
+        try:
+            set_startup(startup_var.get())
+        except OSError as exc:
+            startup_var.set(not startup_var.get())
+            messagebox.showerror("开机自启动设置失败", str(exc))
+            return
+        status_var.set("状态：开机自启动已%s" %
+                       ("开启（登录后后台注入）" if startup_var.get() else "关闭"))
+
+    ttk.Checkbutton(frm, text="开机自动启动（登录后后台静默注入）",
+                    variable=startup_var, command=toggle_startup).pack(
+                        anchor="w", pady=(px(8), px(0)))
 
     btnfrm = ttk.Frame(frm); btnfrm.pack(fill="x", pady=(px(14), px(6)))
     ttk.Button(btnfrm, text="① 注入 Hook", command=do_inject).pack(side="left", padx=px(3))
@@ -1080,6 +1194,15 @@ def build_gui():
 
 
 if __name__ == "__main__":
+    if "--install-startup" in sys.argv:
+        print("开机自启动已设置：", set_startup(True))
+        sys.exit(0)
+    if "--uninstall-startup" in sys.argv:
+        set_startup(False)
+        print("开机自启动已关闭")
+        sys.exit(0)
+    if "--background" in sys.argv:
+        sys.exit(run_background())
     if "--check" in sys.argv:
         pid = find_explorer_pid()
         print("explorer PID:", pid)
