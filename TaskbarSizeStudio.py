@@ -651,10 +651,12 @@ def ensure_combo():
 
 # ---------------- 开机自启动 / 后台注入 ----------------
 def _startup_command():
-    """返回无窗口解释器 + 本脚本 + 后台参数的注册表命令。"""
+    """返回无窗口解释器 + 合并主程序（若存在）+ 后台参数的注册表命令。"""
     pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
     interpreter = pythonw if os.path.isfile(pythonw) else sys.executable
-    return subprocess.list2cmdline([interpreter, os.path.abspath(__file__), "--background"])
+    merged = os.path.join(BASE, "TaskbarStudio.py")
+    entry = merged if os.path.isfile(merged) else os.path.abspath(__file__)
+    return subprocess.list2cmdline([interpreter, entry, "--background"])
 
 
 def set_startup(enabled):
@@ -734,7 +736,12 @@ def run_background():
 
 
 # ---------------- GUI ----------------
-def build_gui():
+def build_gui(parent=None):
+    """构建任务栏调节界面。
+
+    parent=None：独立运行（兼容原入口，自建 root 并进入 mainloop）。
+    parent=Frame：嵌入合并主程序的 Notebook 标签页，不创建新窗口。
+    """
     import tkinter as tk
     from tkinter import ttk, messagebox
 
@@ -761,7 +768,8 @@ def build_gui():
         state["multirow"] = (ini_rows >= 2)
         save_state(state)
 
-    root = tk.Tk()
+    embedded = parent is not None
+    root = parent if embedded else tk.Tk()
     # v3.7: 物理像素缩放。字体用「点」无需改（感知后 Tk 按物理 DPI 渲染），
     # 但几何/间距是像素单位，需按 DPI 放大，否则窗口和控件视觉上缩小 1/3。
     _dpi = root.winfo_fpixels('1i')
@@ -771,9 +779,10 @@ def build_gui():
         return max(1, int(round(v * _scale)))
     def phys(v):
         return px(v)
-    root.title("任务栏尺寸调节工作室 v3.8")
-    root.geometry(f"{px(470)}x{px(680)}")
-    root.minsize(px(430), px(320))
+    if not embedded:
+        root.title("任务栏尺寸调节工作室 v3.8")
+        root.geometry(f"{px(470)}x{px(680)}")
+        root.minsize(px(430), px(320))
 
     # 内容放在可滚动 Canvas 中：窗口可自由缩放，缩小高度也不会截断底部按钮。
     host = ttk.Frame(root)
@@ -1190,7 +1199,8 @@ def build_gui():
     refresh_status()
     _refresh_start_chk()  # 初始化同步开始按钮勾选框+大小滑块（以 ini 为准）
 
-    root.mainloop()
+    if not embedded:
+        root.mainloop()
 
 
 if __name__ == "__main__":

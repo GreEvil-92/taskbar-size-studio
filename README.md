@@ -1,8 +1,8 @@
-# Taskbar Size Studio / 任务栏尺寸调节工作室
+# Taskbar Studio / 任务栏与图标工作室
 
-Windows 10（19045）任务栏尺寸与外观调节工具：**连续调节任务栏图标大小（36–64 px）**、**托盘通知区域横向双排**、**开始按钮自定义图案**，并可一键还原系统默认样式。
+Windows 10（19045）任务栏与快捷方式图标工作室：**连续调节任务栏图标大小（36–64 px）**、**托盘通知区域横向双排**、**开始按钮自定义图案**、**本机快捷方式图标替换 / 图标包**，并可一键还原系统默认样式。
 
-界面用 Python + Tkinter 编写，实际改动由注入到 `explorer.exe` 的 5 个 C 写的 DLL 完成（全部可逆）。
+一个窗口、两个标签页；界面用 Python + Tkinter 编写，任务栏改动由注入到 `explorer.exe` 的 5 个 C 写的 DLL 完成（全部可逆）。
 
 ## 功能
 
@@ -12,15 +12,16 @@ Windows 10（19045）任务栏尺寸与外观调节工具：**连续调节任务
 | 托盘通知区横向双排 | 子类化托盘 toolbar / SysPager，改写 `TB_SETROWS` 与容器宽度 | `[Taskbar] TrayRows=2` |
 | 开始按钮三态图案 | 子类化 Start 窗口，`WM_PAINT` 里 AlphaBlend 用户 BMP | `[StartBtn] Enabled` |
 | 点击守卫 / 宽度冻结 | NOP 补丁 + 宽度夹紧 + 幽灵 DOWN 吞噬 | `[Diag] Patch/FixClick/FixJump/Freeze` |
+| 本机快捷方式图标替换 / 图标包 | 扫描 lnk、拖入图标、多尺寸 ICO、自动备份、任务栏小图标自动修复 | 「图标替换」标签页 |
 
 ## 运行
 
 ```
-双击 启动.bat        # 或  python TaskbarSizeStudio.py
+双击 启动.bat        # 或  python TaskbarStudio.py
 ```
 
-- 依赖：Python 3.x（自带 tkinter）。Pillow 仅「导入开始按钮三态图」时需要。
-- DLL 必须与 `TaskbarSizeStudio.py` **同目录**（程序按自身路径查找）。
+- 依赖：Python 3.x（自带 tkinter）+ pywin32 + Pillow。Pillow 用于图标预览、多尺寸 ICO 生成和开始按钮三态图导入。
+- DLL 必须与 `TaskbarStudio.py` / `TaskbarSizeStudio.py` **同目录**（程序按自身路径查找）。
 - 需要以能写 `explorer.exe` 内存的权限运行；部分安全软件会拦截远程线程注入。
 - 仓库里的 `taskbar_size.ini` 中 `[StartBtn] Bmp0~2` 是作者机器的绝对路径，克隆到别的机器后请在界面里重新导入三态图，或把三条路径改成自己的实际路径。
 
@@ -33,9 +34,9 @@ Windows 10（19045）任务栏尺寸与外观调节工具：**连续调节任务
 也可用命令行管理：
 
 ```
-python TaskbarSizeStudio.py --install-startup
-python TaskbarSizeStudio.py --uninstall-startup
-python TaskbarSizeStudio.py --background
+python TaskbarStudio.py --install-startup
+python TaskbarStudio.py --uninstall-startup
+python TaskbarStudio.py --background
 ```
 
 后台运行日志位于同目录 `taskbar_studio_background.log`。点击「卸载 Hook」会同时关闭开机自启动，
@@ -112,7 +113,10 @@ tcc\tcc\tcc.exe -shared -o taskbar_hook_start_v7.dll src\taskbar_hook_start_v7.c
 ## 目录
 
 ```
-TaskbarSizeStudio.py        主程序
+TaskbarStudio.py             合并主程序（一个窗口 / 两个标签页）
+TaskbarSizeStudio.py         任务栏调节模块（也可独立运行）
+IconPackPOC.py               图标替换界面（也可独立运行）
+iconpack.py                  图标替换底层模块
 taskbar_hook_v6.dll         图标尺寸 hook（窄口径）
 taskbar_hook_v12r21.dll     托盘双排
 taskbar_hook_v27patch2.dll  点击守卫
@@ -224,5 +228,12 @@ tcc 不支持 `__try/__except`，所以不用 SEH，改成**纯校验**：写内
 - 新增 HKCU Run 自启动管理：`--install-startup` / `--uninstall-startup`，界面提供复选框。
 - 使用命名互斥量防止多个后台实例同时注入；运行日志写入 `taskbar_studio_background.log`。
 - 「卸载 Hook」会同时关闭开机自启动，避免下次登录重新注入。
+
+### 2026-12-16（合并任务栏调节 + 图标替换）
+- 新增 `TaskbarStudio.py`：一个 Tk root + `ttk.Notebook` 两个标签页，原两个程序仍可独立运行。
+- `TaskbarSizeStudio.build_gui(parent=...)` 支持嵌入 Frame；`IconPackPOC.App(root, container=..., embedded=True)` 支持嵌入，同时保留顶层 Win32 拖放与关闭钩子。
+- 开机自启动与 `--background/--install-startup/--uninstall-startup/--check` 统一走合并主程序；`_startup_command()` 优先指向 `TaskbarStudio.py`。
+- `_apply_rows` 增加 ICO 兜底，任何入口写入快捷方式的永远是 ICO，避免 PNG 导致 explorer 显示白色文档图标。
+- 启动脚本与发布包同步更新。
 
 ### 待办（未修）
