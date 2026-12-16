@@ -4,3 +4,8 @@ __pycache__/
 tb_size_log.txt
 _recovery/
 *.zip
+build/
+dist/
+dist_debug/
+*.spec
+debug_scan.txt

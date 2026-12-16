@@ -47,7 +47,9 @@ from tkinter import ttk, filedialog, messagebox
 from PIL import Image, ImageTk
 import iconpack as ip
 
-BASE = os.path.dirname(os.path.abspath(__file__))
+BASE = (os.path.dirname(os.path.abspath(sys.executable))
+        if getattr(sys, "frozen", False)
+        else os.path.dirname(os.path.abspath(__file__)))
 ICON_CACHE = os.path.join(BASE, "_recovery", "iconpack_icons")
 PENDING = os.path.join(BASE, "_recovery", "iconpack_pending.json")  # 提权重启待办
 
@@ -1000,15 +1002,18 @@ class App:
         except Exception as e:
             messagebox.showerror("保存待办失败", str(e))
             return
-        script = os.path.abspath(__file__)
         # 用 ShellExecuteExW：返回 BOOL，失败用 GetLastError 拿准确错误码
         # （ShellExecuteW 的返回值无法区分成功和 1223 这类 >32 的错误码）
         sei = _SHELLEXECUTEINFOW()
         sei.cbSize = ctypes.sizeof(_SHELLEXECUTEINFOW)
         sei.fMask = _SEE_MASK_NOCLOSEPROCESS
         sei.lpVerb = "runas"
-        sei.lpFile = sys.executable
-        sei.lpParameters = '"%s" --apply-pending' % script
+        if getattr(sys, "frozen", False):
+            sei.lpFile = os.path.abspath(sys.executable)
+            sei.lpParameters = "--apply-pending"
+        else:
+            sei.lpFile = sys.executable
+            sei.lpParameters = '"%s" --apply-pending' % os.path.abspath(__file__)
         sei.lpDirectory = BASE
         sei.nShow = 1
         try:

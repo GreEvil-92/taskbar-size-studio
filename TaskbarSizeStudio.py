@@ -51,7 +51,11 @@ def _enable_dpi_awareness():
 
 _enable_dpi_awareness()
 
-BASE = os.path.dirname(os.path.abspath(__file__))
+# PyInstaller onefile 会把模块解压到临时 _MEIPASS；DLL/INI/状态必须放在
+# EXE 同目录，才能跨启动持久化，并让 explorer 加载到稳定的 DLL 路径。
+BASE = (os.path.dirname(os.path.abspath(sys.executable))
+        if getattr(sys, "frozen", False)
+        else os.path.dirname(os.path.abspath(__file__)))
 DLL = os.path.join(BASE, "taskbar_hook_v6.dll")        # 图标尺寸 hook
 DLL_TRAY = os.path.join(BASE, "taskbar_hook_v12r21.dll")  # 托盘双排 hook
 DLL_PATCH = os.path.join(BASE, "taskbar_hook_v27patch2.dll")  # explorer 点击守卫 NOP
@@ -652,6 +656,8 @@ def ensure_combo():
 # ---------------- 开机自启动 / 后台注入 ----------------
 def _startup_command():
     """返回无窗口解释器 + 合并主程序（若存在）+ 后台参数的注册表命令。"""
+    if getattr(sys, "frozen", False):
+        return subprocess.list2cmdline([os.path.abspath(sys.executable), "--background"])
     pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
     interpreter = pythonw if os.path.isfile(pythonw) else sys.executable
     merged = os.path.join(BASE, "TaskbarStudio.py")

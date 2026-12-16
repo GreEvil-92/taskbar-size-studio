@@ -14,6 +14,7 @@ iconpack.py —— 本机快捷方式图标替换 / 图标包（POC 核心模块
 本模块不 import TaskbarSizeStudio，避免触发其自动注入；可安全独立运行。
 """
 import os
+import sys
 import re
 import json
 import glob
@@ -22,7 +23,9 @@ import ctypes
 from ctypes import wintypes
 
 # ---------------------------------------------------------------- 路径常量
-BASE = os.path.dirname(os.path.abspath(__file__))
+BASE = (os.path.dirname(os.path.abspath(sys.executable))
+        if getattr(sys, "frozen", False)
+        else os.path.dirname(os.path.abspath(__file__)))
 BACKUP_DIR = os.path.join(BASE, "_recovery", "iconpack_backup")
 PACK_DIR = os.path.join(BASE, "_recovery", "iconpack_packs")
 MANIFEST = os.path.join(BASE, "iconpack_manifest.json")

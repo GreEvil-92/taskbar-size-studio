@@ -16,6 +16,12 @@ Windows 10（19045）任务栏与快捷方式图标工作室：**连续调节任
 
 ## 运行
 
+### Windows 封装版（无需安装 Python）
+
+从 [Releases](https://github.com/GreEvil-92/taskbar-size-studio/releases) 下载最新的 Windows x64 ZIP，解压后双击 `TaskbarStudio.exe`。请将 EXE、5 个 DLL 和 3 个 BMP 保持在同一目录。
+
+### 源码运行
+
 ```
 双击 启动.bat        # 或  python TaskbarStudio.py
 ```
@@ -103,6 +109,12 @@ tcc\tcc\tcc.exe -shared -o taskbar_hook_start_v7.dll src\taskbar_hook_start_v7.c
 2. 重启 explorer（任务管理器 → 重启 Windows 资源管理器），所有 hook 卸载
 
 脚本 `emergency_restore` 类逻辑见程序内的卸载流程：先写关闭态 ini，再按 `Shell_TrayWnd` 所属 PID 结束任务栏资源管理器，让系统自动重启；不会按进程名结束其他资源管理器窗口。
+
+## 许可证与构建
+
+本项目以 [MIT License](LICENSE) 开源，允许自由使用、修改和分发，只需保留版权与许可声明。
+
+依赖安装与 PyInstaller 封装步骤见 [BUILD.md](BUILD.md)。
 
 ## 已知限制
 
